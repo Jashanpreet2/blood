@@ -1,0 +1,69 @@
+namespace browser
+
+/// The tree under `id` as `tag(child child)`, with text in quotes.
+priv fn sketch(d: Doc, id: u64) -> str {
+    if d.is_text(id) { return "'${d.nodes[id].text}'" }
+    let out = d.nodes[id].tag.clone()
+    if !d.nodes[id].children.is_empty() {
+        let parts: Vec<str> = []
+        for c in d.nodes[id].children { parts.push(sketch(d, c)) }
+        let inner = std.text.join(parts, " ")
+        out.push("($inner)")
+    }
+    out
+}
+
+priv fn body_of(html: str) -> str {
+    let d = parse_html(html)
+    sketch(d, d.body)
+}
+
+test "a missing end tag is implied" {
+    assert body_of("<p>one<p>two") == "body(p('one') p('two'))"
+    assert body_of("<ul><li>a<li>b<ul><li>c</ul></ul>") == "body(ul(li('a') li('b' ul(li('c')))))"
+    assert body_of("<table><tr><td>1<td>2<tr><td>3</table>x") == "body(table(tr(td('1') td('2')) tr(td('3'))) 'x')"
+}
+
+test "head and body are separated" {
+    let d = parse_html("<!doctype html><title>A &amp; B</title><!-- no --><h1>Hi</h1>")
+    assert d.title() == "A & B"
+    assert sketch(d, d.body) == "body(h1('Hi'))"
+}
+
+test "raw text is not parsed as markup" {
+    assert body_of("<p>a</p><script>if (a<b) { '</p>' }</script>b") == "body(p('a') script('if (a<b) { '</p>' }') 'b')"
+}
+
+test "attributes in every quoting" {
+    let d = parse_html("<a HREF=x.html title='a \"b\"' data-n=\"1&lt;2\" hidden>t</a>")
+    let a = d.find_tag("a")
+    assert d.attr(a, "href") == "x.html" && d.attr(a, "title") == "a \"b\"" && d.attr(a, "data-n") == "1<2"
+    assert d.has_attr(a, "hidden") && !d.has_attr(a, "class")
+}
+
+test "entities" {
+    assert decode_entities("&lt;a&gt; &#65;&#x42; &eacute; &nope; &") == "<a> AB \u{e9} &nope; &"
+    assert decode_entities("&#150;&#0;") == "\u{2013}\u{fffd}"
+    assert decode_entities("?a=1&copy=2") == "?a=1&copy=2"
+}
+
+test "stray and broken markup never traps" {
+    for s in ["", "<", "</", "<a", "<a b", "<a b=", "<a b='", "<!--", "<!", "</p>", "<script>", "a < b", "</table></td>", "&#", "&#x;"] {
+        assert parse_html(s).nodes.len() >= 3
+    }
+}
+
+test "deep nesting is bounded" {
+    let s: str = ""
+    for _ in 0..5000u64 { s.push("<div>") }
+    s.push("x")
+    let d = parse_html(s)
+    assert d.text_of(0) == "x"
+}
+
+test "any bytes parse" (seed: u64, mut random: std.Tape) {
+    let parts = ["<", ">", "/", "p", "td", "table", "li", " ", "=", "\"", "'", "&", "#", ";", "a", "!--", "-->", "script", "</", "x"]
+    let s: str = ""
+    for _ in 0..40u64 { s.push(parts[random.pick(parts.len())]) }
+    assert parse_html(s).nodes.len() >= 3
+}

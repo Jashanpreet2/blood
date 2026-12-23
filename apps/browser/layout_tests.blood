@@ -1,0 +1,157 @@
+namespace browser
+
+/// Lays out `html` in a window 800 wide where a character is 8 wide and lines are 16 * 1.2 tall.
+priv fn page(html: str) -> Layout {
+    let d = parse_html(html)
+    let vp = Viewport { w: 800.0, h: 600.0 }
+    let sheets: Vec<Sheet> = [parse_sheet(UA_CSS, vp), parse_sheet("body { margin: 0 }", vp)]
+    for i in 0..d.nodes.len() { if d.nodes[i].tag == "style" { sheets.push(parse_sheet(d.text_of(i), vp)) } }
+    let styles = compute_styles(d, sheets, vp, TEST_KEY)
+    provide { Measure.Fixed } { lay_out(Page { doc: move d, styles: move styles, vp }) }
+}
+
+/// The first text item that starts with `t`.
+priv fn find(l: Layout, t: str) -> Item {
+    for it in l.items { if it.kind == .Text && it.text.starts_with(t) { return it.clone() } }
+    Item { kind: .Text, x: -1.0, y: -1.0, w: -1.0, h: -1.0 }
+}
+
+/// The first filled rectangle of color `c`.
+priv fn fill(l: Layout, c: u32) -> Item {
+    for it in l.items { if it.kind == .Rect && it.color == c { return it.clone() } }
+    Item { kind: .Rect, x: -1.0, y: -1.0, w: -1.0, h: -1.0 }
+}
+
+priv const RED: u32 = 0xff0000ff
+priv const LIME: u32 = 0x00ff00ff
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.6 }
+
+/// Resolves `grid-template-columns` for a container `w` wide whose cells are empty.
+priv fn grid_columns(spec: str, em: f32, w: f32, gap: f32, vp: Viewport) -> Vec<f32> {
+    let tracks = track_list(spec, em, w, gap, vp)
+    track_sizes(tracks, [Size {} for _ in tracks], em, w, gap, vp)
+}
+
+test "text wraps at the window's edge" {
+    let s: str = ""
+    for _ in 0..30u64 { s.push("word ") }
+    let l = page("<p style='margin:0'>$s")
+    let rows: u64 = 0
+    for it in l.items {
+        if it.kind == .Text { rows += 1; assert it.x == 0.0 && it.w <= 800.0 }
+    }
+    // Each word and space is 40 wide, and the last space of a line hangs.
+    assert rows == 2
+}
+
+test "margins collapse between siblings and through parents" {
+    let l = page("<div style='margin:10px 0;height:20px;background:red'></div><div><div style='margin-top:30px;height:20px;background:lime'></div></div>")
+    assert near(fill(l, RED).y, 10.0) && near(fill(l, LIME).y, 60.0)
+}
+
+test "width, padding, border and auto margins" {
+    let l = page("<div style='width:200px;padding:10px;border:5px solid blue;margin:0 auto;background:red'>x</div>")
+    let r = fill(l, RED)
+    assert near(r.w, 230.0) && near(r.x, 285.0) && r.border_w == 5.0 && near(find(l, "x").x, 300.0)
+    assert near(fill(page("<div style='width:200px;padding:10px;box-sizing:border-box;background:red'>x</div>"), RED).w, 200.0)
+}
+
+test "text alignment" {
+    assert near(find(page("<p style='text-align:center'>abcd"), "abcd").x, 384.0)
+    assert near(find(page("<p style='text-align:right'>abcd"), "abcd").x, 768.0)
+}
+
+// A text item is 1.4 em tall and centered on its line, so it starts 1.6 above a line of 19.2.
+test "floats push text aside and clear moves below" {
+    let l = page("<div style='float:left;width:100px;height:50px;background:red'></div><div style='float:right;width:60px;height:50px;background:lime'></div>text<p style='clear:both'>below")
+    assert near(fill(l, RED).x, 0.0) && near(fill(l, LIME).x, 740.0)
+    assert near(find(l, "text").x, 100.0) && near(find(l, "below").y, 48.4)
+}
+
+test "a table sizes columns to content and honors spans" {
+    let l = page("<table cellspacing=0 cellpadding=0><tr><td>aaaa<td>bb<tr><td colspan=2>c<tr><td rowspan=2>d<td>e<tr><td>f</table>")
+    assert near(find(l, "bb").x, 32.0) && near(find(l, "f").x, 32.0) && find(l, "f").y > find(l, "e").y
+}
+
+test "a wide table shares its width" {
+    let l = page("<table width='100%' cellspacing=0 cellpadding=0><tr><td width='25%' bgcolor=red>a<td bgcolor=lime>b</table>")
+    assert near(fill(l, RED).w, 200.0) && near(fill(l, LIME).w, 600.0)
+}
+
+test "flex rows grow, center and push apart" {
+    let l = page("<div style='display:flex;align-items:center'><div style='width:100px;height:100px;background:red'></div><div style='flex:1;height:20px;background:lime'></div></div>")
+    assert near(fill(l, LIME).x, 100.0) && near(fill(l, LIME).w, 700.0) && near(fill(l, LIME).y, 40.0)
+    let m = page("<div style='display:flex;justify-content:space-between'><b>aa</b><b>bb</b></div>")
+    assert near(find(m, "aa").x, 0.0) && near(find(m, "bb").x, 784.0)
+    let k = page("<div style='display:flex'><b>aa</b><b style='margin-left:auto'>bb</b></div>")
+    assert near(find(k, "bb").x, 784.0)
+}
+
+test "flex items wrap and columns stack" {
+    let l = page("<div style='display:flex;flex-wrap:wrap;gap:10px'><div style='width:500px;height:10px;background:red'></div><div style='width:500px;height:10px;background:lime'></div></div>")
+    assert near(fill(l, LIME).y, 20.0) && near(fill(l, LIME).x, 0.0)
+    let m = page("<div style='display:flex;flex-direction:column;gap:5px'><div style='height:10px;background:red'></div><div style='height:10px;background:lime'></div></div>")
+    assert near(fill(m, LIME).y, 15.0) && near(fill(m, LIME).w, 800.0)
+}
+
+test "a trailing space does not push a line below a float" {
+    let l = page("<div style='width:100px'><i style='float:right;width:20px;height:60px'></i>aaaaaaaaaa bb</div>")
+    assert find(l, "aaaaaaaaaa").y < 20.0 && find(l, "bb").y < 40.0
+}
+
+test "grid areas, lines and spans" {
+    let l = page("<style>body{margin:0}.g{display:grid;grid-template:auto auto/100px 1fr;grid-template-areas:'top top' 'side main'}</style><div class=g><p style='grid-area:main;margin:0'>m<p style='grid-area:side;margin:0'>s<p style='grid-area:top;margin:0'>t</div>")
+    assert find(l, "t").x == 0.0 && find(l, "s").x == 0.0 && find(l, "m").x == 100.0
+    assert find(l, "s").y == find(l, "m").y && find(l, "s").y > find(l, "t").y
+    let l = page("<style>body{margin:0}.g{display:grid;grid-template-columns:repeat(3,50px)}</style><div class=g><b style='grid-column:2/-1'>a</b><b>b</b><b>c</b><b style='grid-column:span 2'>d</b></div>")
+    assert find(l, "a").x == 50.0 && find(l, "b").x == 0.0 && find(l, "c").x == 50.0 && find(l, "d").x == 0.0
+    assert find(l, "b").y > find(l, "a").y && find(l, "d").y > find(l, "c").y
+}
+
+test "grid tracks" {
+    let vp = Viewport { w: 800.0, h: 600.0 }
+    assert grid_columns("100px 1fr 3fr", 16.0, 500.0, 0.0, vp) == [100.0, 100.0, 300.0]
+    assert grid_columns("repeat(2, 1fr)", 16.0, 210.0, 10.0, vp) == [100.0, 100.0]
+    assert grid_columns("repeat(auto-fill, minmax(90px, 1fr))", 16.0, 200.0, 0.0, vp) == [100.0, 100.0]
+    let l = page("<div style='display:grid;grid-template-columns:1fr 1fr'><div>a</div><div>b</div><div>c</div></div>")
+    assert near(find(l, "b").x, 400.0) && near(find(l, "c").x, 0.0) && find(l, "c").y > find(l, "a").y
+}
+
+test "positioned boxes" {
+    let l = page("<div style='position:relative;margin-left:100px;width:200px;height:100px'><div style='position:absolute;right:0;bottom:0;width:20px;height:10px;background:red'></div></div>")
+    assert near(fill(l, RED).x, 280.0) && near(fill(l, RED).y, 90.0) && fill(l, RED).layer > 0
+    assert near(find(page("<span style='position:relative;left:5px;display:inline-block'>x</span>"), "x").x, 5.0)
+}
+
+test "links, lists and line breaks" {
+    let l = page("<ol start=3><li>one<li>two</ol><a href='/x'>go <b>there</b></a><br>next")
+    assert find(l, "3.").x >= 0.0 && find(l, "4.").y > find(l, "3.").y
+    assert l.targets[find(l, "there").link].href == "/x" && find(l, "next").link == NONE && near(find(l, "next").x, 0.0)
+}
+
+test "preformatted text keeps its shape" {
+    let l = page("<pre>a  b\n  c</pre>")
+    assert find(l, "a  b").w > 0.0 && find(l, "  c").y > find(l, "a  b").y
+}
+
+test "markers" {
+    assert marker_text(.LowerRoman, 14) == "xiv." && marker_text(.UpperAlpha, 28) == "AB." && marker_text(.Decimal, 7) == "7."
+}
+
+test "hidden things take no room" {
+    let l = page("<p hidden>a</p><script>b</script><div style='display:none'>c</div><p style='margin:0'>d")
+    assert find(l, "a").w < 0.0 && find(l, "b").w < 0.0 && find(l, "c").w < 0.0 && find(l, "d").y < 5.0
+}
+
+test "any page lays out" (seed: u64, mut random: std.Tape) {
+    let tags = ["div", "p", "table", "tr", "td", "span", "a href=x", "ul", "li", "img", "input", "button", "br", "b"]
+    let looks = ["float:left", "float:right", "display:flex", "display:grid;grid-template-columns:1fr 2fr", "display:grid;grid-template-areas:'a b' 'a c'", "grid-area:a", "grid-column:2/-1;grid-row:3", "grid-row:-4/span 9", "grid-column:9", "position:absolute", "position:fixed;right:1px", "display:inline-block", "width:50%", "width:10px", "height:20px;overflow:hidden", "margin:-5px", "display:table", "display:table-cell", "clear:both", "display:contents", "white-space:pre", "display:flex;flex-wrap:wrap", "flex:1", "position:relative"]
+    let s: str = ""
+    for _ in 0..25u64 {
+        if random.pick(4) == 0 { s.push("</div>") } else if random.pick(3) == 0 { s.push("some text ") }
+        else { s.push("<${tags[random.pick(tags.len())]} style='${looks[random.pick(looks.len())]}'>") }
+    }
+    let l = page(s)
+    for it in l.items { assert std.f32.is_finite(it.x) && std.f32.is_finite(it.y) && it.h >= 0.0 }
+}

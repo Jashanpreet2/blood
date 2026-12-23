@@ -1,0 +1,66 @@
+namespace browser
+
+priv const TEST_KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([3; 16])
+
+/// The style of the first `<x>` in `html` under `css`.
+priv fn style_x(css: str, html: str) -> Style {
+    let d = parse_html(html)
+    let vp = Viewport { w: 1000.0, h: 800.0 }
+    let s = compute_styles(d, [parse_sheet(UA_CSS, vp), parse_sheet(css, vp)], vp, TEST_KEY)
+    s.list[d.find_tag("x")]
+}
+
+/// Whether `id` matches selector text `s`.
+priv fn matches(d: Doc, id: u64, s: str, key: std.crypto.SipKey) -> bool {
+    let .Some(sel) = parse_selector(s) else { return false }
+    selector_ok(d, places_of(d, key), id, sel, sel.parts.len() - 1)
+}
+
+test "specificity, order and importance" {
+    assert style_x("#a { color: red } .b { color: blue } x { color: green }", "<x id=a class=b>").color == 0xff0000ff
+    assert style_x("x { color: red } x { color: blue }", "<x>").color == 0x0000ffff
+    assert style_x("x { color: red !important } #a { color: blue }", "<x id=a style='color: lime'>").color == 0xff0000ff
+    assert style_x("x { color: red }", "<x style='color: lime'>").color == 0x00ff00ff
+}
+
+test "selectors" {
+    let d = parse_html("<ul class='a b'><li>1<li id=two>2<li>3</ul><p>t</p><div data-k='x y'></div>")
+    let two = d.find_tag("li")
+    for i in 0..d.nodes.len() { if d.attr(i, "id") == "two" { two = i } }
+    for s in ["li", "ul li", "ul > li", "body li#two", ".a.b > #two", "li:nth-child(2)", "li + li", "li:not(:first-child)", "li:is(p, #two)", "ul:first-child li", "*"] {
+        assert matches(d, two, s, TEST_KEY)
+    }
+    for s in ["p", "ol li", "body > li", "li:first-child", "li:last-child", "li::before", "li:hover", ".a.c li", "li:nth-child(odd)", "", "li >", "!!"] {
+        assert !matches(d, two, s, TEST_KEY)
+    }
+    assert matches(d, d.find_tag("p"), "ul ~ p", TEST_KEY) && matches(d, d.find_tag("p"), "ul + p", TEST_KEY)
+    assert matches(d, d.find_tag("div"), "[data-k~=y]", TEST_KEY) && !matches(d, d.find_tag("div"), "[data-k=y]", TEST_KEY)
+}
+
+test "inheritance and em" {
+    let s = style_x("div { font-size: 20px; color: red; padding: 5px } x { font-size: 2em; margin: 1em }", "<div><x>")
+    assert s.size == 40.0 && s.color == 0xff0000ff && s.margin[TOP].px == 40.0 && s.pad[TOP].px == 0.0
+}
+
+test "custom properties" {
+    assert style_x(":root { --c: red; --d: var(--c) } x { color: var(--d) }", "<x>").color == 0xff0000ff
+    assert style_x("x { color: var(--no, blue) }", "<x>").color == 0x0000ffff
+    assert style_x("x { color: red; color: var(--no) }", "<x>").color == 0xff0000ff
+    assert style_x(":root { --a: var(--b); --b: var(--a) } x { color: var(--a) }", "<x>").color == BLACK
+}
+
+test "shorthands" {
+    let s = style_x("x { margin: 1px 2px 3px; border: 2px solid red; border-left: none; font: italic bold 20px/30px Arial, serif; flex: 2 }", "<x>")
+    assert s.margin[BOTTOM].px == 3.0 && s.margin[LEFT].px == 2.0
+    assert s.border(TOP) == 2.0 && s.border(LEFT) == 0.0 && s.border_c[TOP] == 0xff0000ff
+    assert s.italic && s.bold && s.size == 20.0 && s.line_height() == 30.0 && s.family == 1
+    assert s.grow == 2.0 && !s.basis.auto
+}
+
+test "attributes style their element until a sheet does" {
+    assert style_x("", "<body text=red><x>").color == 0xff0000ff
+    let d = parse_html("<table cellpadding=4><td bgcolor=lime>")
+    let vp = Viewport { w: 1000.0, h: 800.0 }
+    let s = compute_styles(d, [parse_sheet(UA_CSS, vp)], vp, TEST_KEY).list[d.find_tag("td")]
+    assert s.bg == 0x00ff00ff && s.pad[TOP].px == 4.0
+}

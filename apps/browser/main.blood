@@ -1,0 +1,588 @@
+/// The window: tabs, address bar and the page, plus `--dump` and `--screenshot` for scripts.
+namespace browser
+
+priv const BAR_H: f32 = 44.0
+priv const TABS_H: f32 = 34.0
+priv const CHROME_H: f32 = 78.0
+/// Worker threads that fetch and decode.
+priv const WORKERS: u64 = 6
+
+priv enum Msg {
+    Tick
+    Resized(f32, f32)
+    Address(str)
+    Enter
+    FocusAddress
+    Back
+    Ahead
+    Reload
+    NewTab
+    CloseTab(u64)
+    PickTab(u64)
+    NextTab
+    Scroll(f32)
+    ToTop
+    ToEnd
+    Press(f32, f32, bool)
+    Hover(f32, f32)
+    Drag(f32)
+    Typed(u64, str)
+    EnterField(u64)
+}
+
+/// A picture on the graphics card, and the page it belongs to.
+priv struct Texture { tab: u64, epoch: u64, url: str, id: ui.ImageId }
+
+priv struct Browser {
+    tabs: Vec<Tab>
+    /// Names each tab across moves in `tabs`.
+    names: Vec<u64> = [1]
+    at: u64 = 0
+    w: f32 = 1100.0
+    h: f32 = 800.0
+    address: str = ""
+    /// The address bar holds something the user is still typing.
+    editing: bool = false
+    /// Where the link under the pointer goes.
+    hint: str = ""
+    loads: u64 = 0
+    names_made: u64 = 1
+    key: std.crypto.SipKey
+    jobs: Vec<Job> = []
+    textures: Vec<Texture> = []
+    ticks: u64 = 0
+}
+
+priv fn Browser.view(b: Browser) -> Viewport { Viewport { w: fmax(b.w, 50.0), h: fmax(b.h - CHROME_H, 50.0) } }
+
+priv fn Browser.next_load(mut b: Browser) -> u64 { b.loads += 1; b.loads }
+
+priv fn Browser.go(mut b: Browser, url: str, form: Option<str>) {
+    let id = b.next_load()
+    b.tabs[b.at].go(url, form, id, mut b.jobs)
+    b.editing = false
+    b.hint = ""
+}
+
+priv fn Browser.open_tab(mut b: Browser, url: str) {
+    b.names_made += 1
+    b.names.push(b.names_made)
+    b.tabs.push(Tab.new(b.key))
+    b.at = b.tabs.len() - 1
+    let id = b.next_load()
+    b.tabs[b.at].fetch(url, .None, id, mut b.jobs)
+    b.editing = false
+}
+
+/// Whether anything is still on its way.
+priv fn Browser.busy(b: Browser) -> bool {
+    for t in b.tabs { if t.busy() || !t.uploads.is_empty() { return true } }
+    b.tabs[b.at].stale(b.view())
+}
+
+priv fn update(mut b: Browser, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let view = b.view()
+    match move msg {
+        .Tick => b.ticks += 1
+        .Resized(w, h) => { b.w = w; b.h = h }
+        .Address(s) => { b.address = move s; b.editing = true }
+        .Enter => { let url = typed(b.address); b.go(url, .None) }
+        .FocusAddress => cmds.focus(address_id())
+        .Back => { let id = b.next_load(); b.tabs[b.at].go_back(id, mut b.jobs); b.editing = false }
+        .Ahead => { let id = b.next_load(); b.tabs[b.at].go_ahead(id, mut b.jobs); b.editing = false }
+        .Reload => {
+            let id = b.next_load()
+            if b.tabs[b.at].busy() { b.tabs[b.at].stop(id) } else { b.tabs[b.at].reload(id, mut b.jobs) }
+        }
+        .NewTab => { b.open_tab("about:home"); cmds.focus(address_id()) }
+        .CloseTab(name) => {
+            if b.tabs.len() == 1 { cmds.quit(); return }
+            for i in 0..b.names.len() {
+                if b.names[i] != name { continue }
+                let _ = try b.tabs.remove(i)
+                let _ = try b.names.remove(i)
+                if b.at > i || b.at >= b.tabs.len() { b.at -= 1 }
+                break
+            }
+            b.editing = false
+        }
+        .PickTab(name) => { for i in 0..b.names.len() { if b.names[i] == name { b.at = i } }; b.editing = false }
+        .NextTab => { b.at = (b.at + 1) % b.tabs.len(); b.editing = false }
+        .Scroll(dy) => b.tabs[b.at].scroll_by(dy)
+        .ToTop => b.tabs[b.at].scroll_by(-HUGE)
+        .ToEnd => b.tabs[b.at].scroll_by(HUGE)
+        .Drag(y) => {
+            let max = b.tabs[b.at].max_scroll()
+            let (_, len) = thumb(b.tabs[b.at], view.h)
+            b.tabs[b.at].scroll_by((y - len / 2.0) / fmax(view.h - len, 1.0) * max - b.tabs[b.at].scroll)
+        }
+        .Press(x, y, aside) => {
+            let target = b.tabs[b.at].target_at(x, y)
+            if target == NONE { return }
+            if b.tabs[b.at].click(target) is .Some(trip) {
+                if aside && trip.form is .None { let here = b.at; b.open_tab(trip.url); b.at = here } else { b.go(trip.url, trip.form) }
+            }
+        }
+        .Hover(x, y) => {
+            let target = b.tabs[b.at].target_at(x, y)
+            let href = if target == NONE { "" } else { b.tabs[b.at].layout.targets[target].href.clone() }
+            b.hint = if href.is_empty() { "" } else { absolute(b.tabs[b.at].base, href) }
+        }
+        .Typed(node, s) => { if node < b.tabs[b.at].page.doc.nodes.len() { set_attr(mut b.tabs[b.at].page.doc, node, "value", s) } }
+        .EnterField(node) => { if b.tabs[b.at].submit(node) is .Some(trip) { b.go(trip.url, trip.form) } }
+    }
+}
+
+priv fn address_id() -> ui.Id { ui.key("root").child("bar").child("address") }
+
+/// Where the scroll bar's thumb begins and how long it is.
+priv fn thumb(t: Tab, h: f32) -> (f32, f32) {
+    let len = fclamp(h * h / fmax(t.layout.height, 1.0), 30.0, h)
+    let max = t.max_scroll()
+    (if max > 0.0 { t.scroll / max * (h - len) } else { 0.0 }, len)
+}
+
+priv fn paint(c: u32) -> ui.Color { ui.Color.srgb((c >> 24).to_u8(), ((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), alpha(c).to_f32() / 255.0) }
+
+priv const INK: u32 = 0x1c2430ff
+priv const MUTED: u32 = 0x5a6675ff
+priv const EDGE: u32 = 0xd4d9e0ff
+priv const PANEL: u32 = 0xf6f7f9ff
+priv const STRIP: u32 = 0xe3e7ecff
+priv const WHITE: u32 = 0xffffffff
+
+/// The first of the twelve page fonts, `family * 4 + bold + 2 * italic` above `ui.FACE_USER`.
+priv fn slot(face: u8) -> u8 { ui.FACE_USER + face }
+
+priv const SANS: u8 = 4
+
+priv fn draw(b: Browser, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(paint(WHITE)), snap_children: true })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        draw_tabs(b, mut v)
+        draw_bar(b, mut v)
+        draw_page(b, mut v)
+    }
+    for cmd in [true, false] {
+        let mods = ui.Mods { cmd, ctrl: !cmd }
+        v.key(.Char { ch: 'l' }, mods, .FocusAddress)
+        v.key(.Char { ch: 'r' }, mods, .Reload)
+        v.key(.Char { ch: 't' }, mods, .NewTab)
+        v.key(.Char { ch: 'w' }, mods, .CloseTab(b.names[b.at]))
+        v.key(.Tab, mods, .NextTab)
+    }
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Right, ui.Mods { opt: true }, .Ahead)
+    v.key(.F { n: 5 }, ui.Mods {}, .Reload)
+    let page = b.view().h
+    v.key(.PageDown, ui.Mods {}, .Scroll(page * 0.9))
+    v.key(.PageUp, ui.Mods {}, .Scroll(-page * 0.9))
+    v.key(.Down, ui.Mods {}, .Scroll(60.0))
+    v.key(.Up, ui.Mods {}, .Scroll(-60.0))
+    v.key(.Home, ui.Mods {}, .ToTop)
+    v.key(.End, ui.Mods {}, .ToEnd)
+}
+
+priv fn draw_tabs(b: Browser, mut v: ui.View<Msg>) {
+    let strip = v.style(ui.Style { bg: .Some(paint(STRIP)), pad: ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 0.0 } })
+    let on = v.style(ui.Style { bg: .Some(paint(PANEL)), radius: 6.0, clip_children: true })
+    let off = v.style(ui.Style { hover_bg: .Some(paint(0xeef1f4ff)), radius: 6.0, clip_children: true })
+    let small = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(paint(MUTED)), hover_bg: .Some(paint(EDGE)), radius: 5.0, font: ui.Font.sized(14.0, slot(SANS)), pad: ui.Insets.xy(7.0, 3.0) })
+    let wide = fclamp((b.w - 60.0) / b.tabs.len().to_f32() - 4.0, 60.0, 220.0)
+    v.row("tabs", ui.Box { h: .Fixed(TABS_H), gap: 4.0, align: .Center, style: strip }) { mut v =>
+        for i in 0..b.tabs.len() {
+            let t = b.tabs[i]
+            let name = if t.waiting { "Loading..." } else if t.title.is_empty() { if t.url.is_empty() { "New tab" } else { t.url.clone() } } else { t.title.clone() }
+            v.row("t${b.names[i]}", ui.Box { w: .Fixed(wide), h: .Fill, align: .Center, style: if i == b.at { on } else { off } }) { mut v =>
+                v.stack("name", ui.Box { w: .Fixed(wide - 28.0), h: .Fixed(29.0) }) { mut v =>
+                    let _ = v.paint_text(shorten(name, ((wide - 40.0) / 6.4).to_u64()), ui.PaintText { at: ui.Rect.new(10.0, 2.0, wide - 40.0, 25.0), color: paint(INK), font: ui.Font.sized(12.5, slot(SANS)), pin_y: .Center })
+                }
+                v.on_click(.PickTab(b.names[i]))
+                v.button_styled("x", "\u{00d7}", small, .CloseTab(b.names[i]))
+            }
+        }
+        v.button_styled("new", "+", small, .NewTab)
+    }
+}
+
+/// `s` cut to about `n` characters.
+priv fn shorten(s: str, n: u64) -> str from {} {
+    let one = collapse(s)
+    let out: str = ""
+    let count: u64 = 0
+    for c in one.chars() {
+        if count >= n { out.push("..."); return out }
+        out.push_scalar(c)
+        count += 1
+    }
+    out
+}
+
+priv fn draw_bar(b: Browser, mut v: ui.View<Msg>) {
+    let t = b.tabs[b.at]
+    let bar = v.style(ui.Style { bg: .Some(paint(PANEL)), pad: ui.Insets.xy(8.0, 6.0) })
+    let ready = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(paint(INK)), hover_bg: .Some(paint(EDGE)), radius: 6.0, font: ui.Font.sized(15.0, slot(SANS)), pad: ui.Insets.xy(9.0, 6.0) })
+    let idle = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(paint(0xb4bcc6ff)), radius: 6.0, font: ui.Font.sized(15.0, slot(SANS)), pad: ui.Insets.xy(9.0, 6.0) })
+    let shown = if b.editing { b.address.clone() } else if t.url == "about:home" { "" } else { t.url.clone() }
+    let field = v.style(ui.Style { bg: .Some(paint(WHITE)), border_w: 1.0, border: .Some(paint(EDGE)), radius: 8.0, color: .Some(paint(if shown.is_empty() { MUTED } else { INK })), caret_ink: .Some(paint(INK)), font: ui.Font.sized(14.0, slot(SANS)), pad: ui.Insets.xy(12.0, 6.0) })
+    v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 4.0, align: .Center, style: bar }) { mut v =>
+        v.button_styled("back", "\u{2190}", if t.can_back() { ready } else { idle }, .Back)
+        v.button_styled("ahead", "\u{2192}", if t.can_ahead() { ready } else { idle }, .Ahead)
+        v.button_styled("reload", if t.busy() { "\u{00d7}" } else { "\u{21bb}" }, ready, .Reload)
+        v.field("address", "Search or type an address", shown, ui.FieldSpec { h: .Fixed(32.0), style: field }, { move s => .Address(move s) })
+        v.on_key(.Enter, ui.Mods {}, .Enter)
+    }
+}
+
+/// What a drawing group holds so far; the group shows boxes, then text, then pictures.
+@derive(Copy) priv struct Drawn { kind: Kind, x: f32, y: f32, r: f32, b: f32 }
+
+/// Whether `it` at `y` must go in a later group to stay above what is already drawn.
+priv fn needs_layer(drawn: Vec<Drawn>, kind: Kind, x: f32, y: f32, w: f32, h: f32) -> bool {
+    for d in drawn {
+        let under = (kind == .Rect && d.kind != .Rect) || (kind == .Text && d.kind is .Image | .Field)
+        if under && x < d.r - 0.5 && x + w > d.x + 0.5 && y < d.b - 0.5 && y + h > d.y + 0.5 { return true }
+    }
+    false
+}
+
+priv fn draw_page(b: Browser, mut v: ui.View<Msg>) {
+    let t = b.tabs[b.at]
+    let view = b.view()
+    let clip = v.style(ui.Style { bg: .Some(paint(WHITE)), clip_children: true, snap_children: true })
+    v.stack("page", ui.Box { h: .Fixed(view.h), style: clip }) { mut v =>
+        let seen: Vec<u64> = []
+        for i in 0..t.layout.items.len() {
+            let it = t.layout.items[i]
+            let y = if it.fixed { it.y } else { it.y - t.scroll }
+            if y > view.h || y + it.h < 0.0 || it.x > view.w || it.x + it.w < 0.0 || it.w <= 0.0 || it.h <= 0.0 { continue }
+            if it.kind == .Rect && alpha(it.color) == 0 && !(it.border_w > 0.0) { continue }
+            seen.push(i)
+        }
+        let at: u64 = 0
+        let layer: u64 = 0
+        while at < seen.len() {
+            // One group takes items until one would be hidden by something the group draws later.
+            let drawn: Vec<Drawn> = []
+            let end = at
+            while end < seen.len() {
+                let it = t.layout.items[seen[end]]
+                let y = if it.fixed { it.y } else { it.y - t.scroll }
+                if needs_layer(drawn, it.kind, it.x, y, it.w, it.h) { break }
+                drawn.push(Drawn { kind: it.kind, x: it.x, y, r: it.x + it.w, b: y + it.h })
+                end += 1
+            }
+            v.stack_ix(layer, ui.Box.fixed(view.w, view.h)) { mut v => draw_items(b, t, seen, at, end, view, mut v) }
+            at = end
+            layer += 1
+        }
+        let (top, len) = thumb(t, view.h)
+        v.stack("over", ui.Box.fixed(view.w, view.h)) { mut v =>
+            if t.max_scroll() > 0.0 {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(view.w - 10.0, top + 2.0, 7.0, len - 4.0), fill: paint(0x00000059), radius: 3.5 })
+            }
+            if !b.hint.is_empty() {
+                let text = shorten(b.hint, 110)
+                let w = fmin(text.len().to_f32() * 7.2 + 20.0, view.w)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, view.h - 24.0, w, 24.0), fill: paint(PANEL), border_w: 1.0, border_color: paint(EDGE) })
+                let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(8.0, view.h - 24.0, w - 8.0, 24.0), color: paint(MUTED), font: ui.Font.sized(12.0, slot(SANS)), pin_y: .Center })
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, precise, .. } => .Send(.Scroll(if precise { dy } else { dy * 3.0 }))
+            .Down { button, .. } => {
+                if button == .Left && e.x > view.w - 14.0 && t.max_scroll() > 0.0 { .Send(.Drag(e.y)) }
+                else if button is .Left | .Middle { .Send(.Press(e.x, e.y, button == .Middle || e.mods.cmd || e.mods.ctrl)) }
+                else { .Pass }
+            }
+            .Move => if e.x > view.w - 14.0 { .Pass } else { .Send(.Hover(e.x, e.y)) }
+            _ => .Pass
+        }
+    }
+}
+
+/// Draws `seen[from..to]` in one group.
+priv fn draw_items(b: Browser, t: Tab, seen: Vec<u64>, from: u64, to: u64, view: Viewport, mut v: ui.View<Msg>) {
+    for i in from..to {
+        let it = t.layout.items[seen[i]]
+        let y = if it.fixed { it.y } else { it.y - t.scroll }
+        if it.kind == .Rect {
+            let h = fmin(it.h, view.h * 4.0 + fmax(-y, 0.0))
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(it.x, y, it.w, h), fill: paint(it.color), radius: fmin(it.radius, fmin(it.w, it.h) / 2.0)
+                border_w: it.border_w, border_color: paint(it.border_c)
+            })
+        } else if it.kind == .Text {
+            // Room to spare on the right, so a rounding difference cannot cut the last letter.
+            let _ = v.paint_text(it.text, ui.PaintText { at: ui.Rect.new(it.x, y, it.w + it.size, it.h), color: paint(it.color), font: ui.Font.sized(it.size, slot(it.face)) })
+        }
+    }
+    for i in from..to {
+        let it = t.layout.items[seen[i]]
+        if !(it.kind is .Image | .Field) { continue }
+        let y = if it.fixed { it.y } else { it.y - t.scroll }
+        let right = it.x + it.w
+        let bottom = y + it.h
+        if right <= 0.0 || bottom <= 0.0 { continue }
+        // Aligned to its end, a box may stick out above and to the left of the window.
+        v.col("n${it.node}", ui.Box { w: .Fixed(right), h: .Fixed(bottom), align: .End, justify: .End }) { mut v =>
+            if it.kind == .Image {
+                if t.sources.get_view(it.node) is .Some(url) {
+                    let id = b.texture(b.names[b.at], t.epoch, url)
+                    if !id.is_none() { v.image("i", ui.Size { w: it.w, h: it.h }, id) }
+                }
+            } else {
+                let d = t.page.doc
+                let look = v.style(ui.Style { color: .Some(paint(it.color)), caret_ink: .Some(paint(it.color)), font: ui.Font.sized(it.size, slot(SANS)), pad: ui.Insets.xy(3.0, 1.0) })
+                let text = field_text(d, it.node)
+                if lowercase(d.attr(it.node, "type")) == "password" { text = "\u{2022}".repeat(text.len()) }
+                let node = it.node
+                v.field("f", d.attr(node, "placeholder"), text, ui.FieldSpec { w: .Fixed(it.w), h: .Fixed(it.h), style: look }, { move s => .Typed(node, move s) })
+                v.on_key(.Enter, ui.Mods {}, .EnterField(node))
+            }
+        }
+    }
+}
+
+priv fn Browser.texture(b: Browser, tab: u64, epoch: u64, url: str) -> ui.ImageId {
+    for x in b.textures { if x.tab == tab && x.epoch == epoch && x.url == url { return x.id } }
+    ui.ImageId.none()
+}
+
+/// Asks the window's fonts how wide text is.
+priv layer Measure.Host(handle: u64): Measure needs { ui.WindowHost } {
+    fn width(text: str, size: f32, face: u8) -> f32 { ui.WindowHost.measure_text(handle, text, size, slot(face).to_u64(), "") }
+}
+
+/// Fetches jobs until the channel closes.
+priv fn worker(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Reply>) needs { http.Client, std.sys.Fs } {
+    loop {
+        let j = jobs.recv() ?? break
+        let _ = done.try_send(run_job(j))
+    }
+}
+
+priv struct Options {
+    url: str = "about:home"
+    dump: bool = false
+    shot: str = ""
+    w: f32 = 1100.0
+    h: f32 = 800.0
+    scroll: f32 = 0.0
+    help: bool = false
+    bad: str = ""
+}
+
+priv const HELP: str = """
+usage: browser [options] [ADDRESS]
+  ADDRESS              a web address, a file path, or words to search for
+  --dump               print the page as text and exit; needs no window
+  --screenshot FILE    save a picture of the window once the page has loaded, and exit
+  --size WxH           window size in points (default 1100x800)
+  --scroll N           scroll down N points before the screenshot
+  -h, --help           show this help
+
+Keys: Ctrl+L address, Ctrl+T new tab, Ctrl+W close tab, Ctrl+Tab next tab, Ctrl+R reload,
+Alt+Left back, Alt+Right forward. Middle click or Ctrl+click opens a link in a new tab.
+"""
+
+priv fn options(args: Vec<str>) -> Options needs { std.sys.FsSys } {
+    let o = Options {}
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if a == "--dump" { o.dump = true }
+        else if a == "-h" || a == "--help" { o.help = true }
+        else if a == "--screenshot" || a == "--size" || a == "--scroll" {
+            if next.is_empty() { o.bad = "$a needs a value"; return o }
+            i += 1
+            if a == "--screenshot" { o.shot = move next }
+            else if a == "--scroll" {
+                if number(next) is .Some(n) { o.scroll = n } else { o.bad = "--scroll needs a number, not $next" }
+            } else {
+                let x = next.find("x") ?? 0
+                let w = number(cut(next, 0, x)) ?? 0.0
+                let h = number(cut(next, std.num.min(x + 1, next.len()), next.len())) ?? 0.0
+                if w < 100.0 || h < 100.0 || w > 8000.0 || h > 8000.0 { o.bad = "--size needs WxH from 100x100 to 8000x8000, not $next" } else { o.w = w; o.h = h }
+            }
+        }
+        else if a.starts_with("-") { o.bad = "unknown option $a" }
+        else { words.push(move a) }
+        i += 1
+    }
+    if !words.is_empty() {
+        let one = std.text.join(words, " ")
+        o.url = if words.len() == 1 && (one.starts_with("./") || one.starts_with("../") || kind_is_local(one)) { "file://${std.path.join(std.sys.cwd() ?? "", one)}" } else { typed(one) }
+    }
+    o
+}
+
+/// A bare file name such as `page.html`, which `typed` would take for a site.
+priv fn kind_is_local(s: str) -> bool { !s.contains("/") && !s.contains(":") && (s.ends_with(".html") || s.ends_with(".htm")) }
+
+/// Prints a page as text, using fixed-width characters for layout.
+priv fn dump(o: Options, key: std.crypto.SipKey) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let t = Tab.new(key)
+    let vp = Viewport { w: o.w, h: o.h }
+    let jobs: Vec<Job> = []
+    t.fetch(o.url, .None, 1, mut jobs)
+    let code: u8 = 0
+    let at: u64 = 0
+    while at < jobs.len() {
+        let j = jobs[at].clone()
+        at += 1
+        // Text needs no pictures.
+        if j.what == .Picture { t.take(Reply { load: j.load, what: .Picture, url: j.url.clone(), error: "skipped" }, mut jobs); continue }
+        let r = run_job(j)
+        if j.what == .Page && !r.error.is_empty() { std.sys.Stdio.eprintln("browser: ${j.url}: ${r.error}"); code = 1 }
+        t.take(move r, mut jobs)
+    }
+    if code != 0 { return code }
+    provide { Measure.Fixed } { if t.stale(vp) { t.refresh(vp) } }
+    std.sys.Stdio.write_out(t.layout.text()) ?? return 1
+    0
+}
+
+priv const FAMILIES: [str; 3] = ["LiberationSerif", "LiberationSans", "LiberationMono"]
+priv const MAC_FAMILIES: [str; 3] = ["TimesNewRomanPS", "ArialMT", "CourierNewPS"]
+
+/// The PostScript name of page font `face` on this system.
+priv fn font_name(face: u8) -> str from {} {
+    let family = (face / 4).to_u64()
+    let style = face % 4
+    if std.os.target() is .MacOs {
+        let bold = style % 2 == 1
+        let italic = style >= 2
+        if family == 1 {
+            return if bold && italic { "Arial-BoldItalicMT" } else if bold { "Arial-BoldMT" } else if italic { "Arial-ItalicMT" } else { "ArialMT" }
+        }
+        let base = MAC_FAMILIES[family]
+        return if bold && italic { "$base-BoldItalicMT" } else if bold { "$base-BoldMT" } else if italic { "$base-ItalicMT" } else { "${base}MT" }
+    }
+    let ends = ["", "-Bold", "-Italic", "-BoldItalic"]
+    "${FAMILIES[family]}${ends[style.to_u64()]}"
+}
+
+priv fn run_window(o: Options, key: std.crypto.SipKey, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Reply>) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    // A picture for a file needs no screen, and only an off-screen window can save one everywhere.
+    let r = if o.shot.is_empty() { ui.app.Runner.open<ui.app.Main, Msg>() } else { ui.app.Runner.open_headless<ui.app.Main, Msg>() }
+    defer r.close()
+    for f in 0..12u64 { r.font(slot(f.to_u8()), font_name(f.to_u8())) }
+    let b = Browser { key, tabs: [Tab.new(key)], w: o.w, h: o.h }
+    let first = b.next_load()
+    b.tabs[0].fetch(o.url, .None, first, mut b.jobs)
+    let spec = ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: o.w, h: o.h } }, theme: .Light, capacity: 4096 }
+    let settled: u64 = 0
+    let code: u8 = 0
+    while r.next(mut b, { s, mut sh =>
+        let title = s.tabs[s.at].title.clone()
+        sh.window_with(ui.app.MAIN, if title.is_empty() { "Blood Browser" } else { "$title - Blood Browser" }, spec)
+        sh.on_change({ i => .Resized(i.w, i.h) })
+        if s.busy() || !o.shot.is_empty() { sh.every("tick", std.time.millis(30), .Tick) }
+    }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut cmds => update(mut s, move m, mut cmds) }) {
+        send(mut b, jobs)
+        let changed = false
+        loop {
+            let .Ok(reply) = done.try_recv() else { break }
+            for i in 0..b.tabs.len() { if b.tabs[i].load == reply.load { b.tabs[i].take(move reply, mut b.jobs); changed = true; break } }
+        }
+        send(mut b, jobs)
+        if upload(mut r, mut b) { changed = true }
+        let view = b.view()
+        // Pictures trickle in, so lay out again for them a few times a second, not for each.
+        let calm = b.tabs[b.at].pics_left == 0 || b.ticks % 8 == 0
+        if b.tabs[b.at].stale(view) && (calm || b.tabs[b.at].layout.items.is_empty()) {
+            let handle = r.window_handle(ui.app.MAIN)
+            if handle != 0 {
+                provide { Measure.Host(handle) } { b.tabs[b.at].refresh(view) }
+                changed = true
+            }
+        }
+        if changed { r.invalidate(ui.app.MAIN) }
+        if !o.shot.is_empty() {
+            if b.busy() { settled = 0; continue }
+            settled += 1
+            if settled == 1 && o.scroll > 0.0 { b.tabs[b.at].scroll_by(o.scroll); r.invalidate(ui.app.MAIN) }
+            // A few frames more, for the last change to reach the screen.
+            if settled >= 12 {
+                let ok = false
+                r.with_window(ui.app.MAIN, { mut w => ok = w.screenshot(o.shot) })
+                if !ok { std.sys.Stdio.eprintln("browser: could not write ${o.shot}"); code = 1 }
+                break
+            }
+        }
+    }
+    if r.open_error_count() > 0 { std.sys.Stdio.eprintln("browser: could not open a window"); code = 2 }
+    code
+}
+
+priv fn send(mut b: Browser, jobs: std.sync.Channel<Job>) {
+    let all = std.mem.replace(mut b.jobs, [])
+    for j in move all { let _ = jobs.try_send(move j) }
+}
+
+/// Moves new pictures to the graphics card, and lets go of those no page shows any more.
+priv fn upload(mut r: ui.app.Runner<ui.app.Main, Msg>, mut b: Browser) -> bool needs { ui.WindowHost } {
+    let any = false
+    for i in 0..b.tabs.len() {
+        if b.tabs[i].uploads.is_empty() { continue }
+        let name = b.names[i]
+        let epoch = b.tabs[i].epoch
+        for u in std.mem.replace(mut b.tabs[i].uploads, []) {
+            let id = ui.ImageId.none()
+            r.with_window(ui.app.MAIN, { mut w => id = w.upload_image(u.pixels, u.w.to_u64(), u.h.to_u64()) })
+            b.textures.push(Texture { tab: name, epoch, url: u.url.clone(), id })
+            any = true
+        }
+    }
+    let k: u64 = 0
+    while k < b.textures.len() {
+        let live = false
+        for i in 0..b.tabs.len() { if b.names[i] == b.textures[k].tab && b.tabs[i].epoch == b.textures[k].epoch { live = true } }
+        if live { k += 1; continue }
+        let old = b.textures[k].id
+        r.with_window(ui.app.MAIN, { mut w => w.release_image(old) })
+        let _ = try b.textures.remove(k)
+    }
+    any
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.DnsLookup } {
+            std.sys.Process.ignore_sigpipe()
+            let o = options(std.os.args())
+            if !o.bad.is_empty() { std.sys.Stdio.eprintln("browser: ${o.bad}\nTry browser --help."); return 2 }
+            if o.help { std.sys.Stdio.write_out(HELP) ?? return 1; return 0 }
+            let key = std.crypto.SipKey.random() ?? { std.sys.Stdio.eprintln("browser: no source of random numbers"); return 1 }
+            let jar = std.sync.Shared.new_mutex<http.CookieJar>(http.CookieJar.with_key(key))
+            defer std.sync.Shared.release_mutex<http.CookieJar>(move jar)
+            provide {
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+                http.Client.Decompress(MAX_BYTES)
+                http.Client.Cookies(jar)
+            } {
+                if o.dump { return dump(o, key) }
+                let jobs = std.sync.Channel.unbounded<Job>()
+                let done = std.sync.Channel.unbounded<Reply>()
+                let code: u8 = 0
+                scope {
+                    let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                    for _ in 0..WORKERS { crew.push(fork { worker(jobs, done) }) }
+                    code = run_window(o, key, jobs, done)
+                    // Nobody is waiting for what is still queued.
+                    while jobs.try_recv() is .Ok(_) {}
+                    std.sync.Channel.close(jobs)
+                    for c in move crew { std.tasks.Task.join_ok(move c) }
+                }
+                std.sync.Channel.release(move jobs)
+                std.sync.Channel.release(move done)
+                code
+            }
+        }
+    }
+}

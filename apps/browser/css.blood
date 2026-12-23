@@ -1,0 +1,470 @@
+/// CSS parsing: style sheets into rules, selectors into matchable parts.
+namespace browser
+
+pub struct Decl {
+    pub prop: str
+    pub value: str
+    pub important: bool = false
+}
+
+@derive(Copy, Eq) pub enum Comb { Descendant, Child, Next, Later }
+@derive(Copy, Eq) pub enum AttrOp { Exists, Equals, Word, Prefix, Suffix, Contains, Dash }
+
+pub struct AttrTest {
+    pub name: str
+    pub op: AttrOp
+    pub value: str
+}
+
+pub enum Pseudo {
+    /// `an + b` among all siblings, or among those of one type, from either end.
+    Nth { a: i64, b: i64, of_type: bool, last: bool }
+    Root
+    Link
+    Empty
+    Checked
+    Disabled
+    Not(Vec<Simple>)
+    Is(Vec<Simple>)
+    /// A state or pseudo-element this browser does not have.
+    Never
+}
+
+/// One compound selector such as `a.nav[href]`.
+pub struct Simple {
+    pub tag: str = ""
+    pub id: str = ""
+    pub classes: Vec<str> = []
+    pub attrs: Vec<AttrTest> = []
+    pub pseudos: Vec<Pseudo> = []
+}
+
+/// `parts[i]` is joined to `parts[i + 1]` by `combs[i]`; the last part is the subject.
+pub struct Selector {
+    pub parts: Vec<Simple> = []
+    pub combs: Vec<Comb> = []
+    pub weight: u64 = 0
+}
+
+/// One selector of a rule with the index of its declaration block.
+pub struct Rule {
+    pub sel: Selector
+    pub block: u64
+}
+
+pub struct Sheet {
+    pub rules: Vec<Rule> = []
+    pub blocks: Vec<Vec<Decl>> = []
+    /// URLs named by `@import`, in order.
+    pub imports: Vec<str> = []
+}
+
+/// The window a style sheet is read for, in points.
+@derive(Copy) pub struct Viewport { pub w: f32, pub h: f32 }
+
+priv fn strip_comments(s: str) -> str {
+    if !s.contains("/*") { return s.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    loop {
+        let open = s.find_from("/*", at) ?? s.len()
+        let before: view str = s[at..open]
+        out.push(before)
+        if open == s.len() { break }
+        out.push(" ")
+        let close = s.find_from("*/", open + 2) ?? s.len()
+        if close == s.len() { break }
+        at = close + 2
+    }
+    out
+}
+
+/// The first of `a`, `b` or `c` at or after `from` outside strings, parentheses and brackets.
+priv fn scan_to(s: str, from: u64, a: u8, b: u8, c: u8) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < s.len() {
+        let x = s.byte(i)
+        if x == '\\' { i += 2; continue }
+        if x == '"' || x == '\'' {
+            i += 1
+            while i < s.len() && s.byte(i) != x { if s.byte(i) == '\\' { i += 1 }; i += 1 }
+            i += 1
+            continue
+        }
+        if x == '(' || x == '[' { depth += 1 }
+        else if x == ')' || x == ']' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && (x == a || x == b || x == c) { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// The `}` that closes the block opened just before `from`.
+priv fn block_end(s: str, from: u64) -> u64 {
+    let depth: u64 = 1
+    let i = from
+    loop {
+        i = scan_to(s, i, '{', '}', '}')
+        if i >= s.len() { return s.len() }
+        if s.byte(i) == '{' { depth += 1 } else { depth -= 1 }
+        if depth == 0 { return i }
+        i += 1
+    }
+}
+
+/// Splits on `sep` outside parentheses and strings; pieces are trimmed.
+pub fn split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at <= s.len() {
+        let end = scan_to(s, at, sep, sep, sep)
+        let part = cut(s, at, end)
+        out.push(part.trim())
+        at = end + 1
+    }
+    out
+}
+
+/// Splits on whitespace outside parentheses and strings.
+pub fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        let end = scan_to(s, i, ' ', '\n', '\t')
+        if end > i {
+            let part = cut(s, i, end)
+            out.push(move part)
+        }
+        i = end + 1
+    }
+    out
+}
+
+pub fn parse_decls(s: str) -> Vec<Decl> {
+    let out: Vec<Decl> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let end = scan_to(s, i, ';', '{', '}')
+        if end < s.len() && s.byte(end) == '{' {
+            // A nested rule: not supported, so skipped whole.
+            i = block_end(s, end + 1) + 1
+            continue
+        }
+        let part: view str = s[i..end]
+        let colon = part.find(":") ?? NONE
+        if colon != NONE {
+            let name = cut(part, 0, colon)
+            let value = cut(part, colon + 1, part.len())
+            let prop = name.trim()
+            if !prop.starts_with("--") { prop = lowercase(prop) }
+            value = value.trim()
+            let important = false
+            let bang = value.rfind("!") ?? NONE
+            if bang != NONE {
+                let tail = cut(value, bang + 1, value.len())
+                if lowercase(tail.trim()) == "important" {
+                    important = true
+                    let kept = cut(value, 0, bang)
+                    value = kept.trim()
+                }
+            }
+            if !prop.is_empty() { out.push(Decl { prop: move prop, value: move value, important }) }
+        }
+        i = end + 1
+    }
+    out
+}
+
+/// Adds the rules of `text` that apply to `vp`.
+pub fn parse_sheet(text: str, vp: Viewport) -> Sheet {
+    let sheet = Sheet {}
+    let s = strip_comments(text)
+    parse_rules(s, vp, mut sheet, 0)
+    sheet
+}
+
+priv fn parse_rules(s: str, vp: Viewport, mut sheet: Sheet, depth: u64) {
+    if depth > 8 { return }
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (is_space(s.byte(i)) || s.byte(i) == ';' || s.byte(i) == '}') { i += 1 }
+        if i >= s.len() { return }
+        if s[i..s.len()].starts_with("<!--") { i += 4; continue }
+        if s[i..s.len()].starts_with("-->") { i += 3; continue }
+        let open = scan_to(s, i, '{', ';', '{')
+        let prelude = cut(s, i, open)
+        if s.byte(i) == '@' {
+            if open >= s.len() || s.byte(open) == ';' {
+                if prelude.starts_with("@import") { add_import(prelude, vp, mut sheet) }
+                i = open + 1
+                continue
+            }
+            let end = block_end(s, open + 1)
+            let words = split_words(prelude)
+            let at = words[0].clone()
+            let cond = cut(prelude, std.num.min(at.len(), prelude.len()), prelude.len())
+            let applies = at == "@layer" || (at == "@media" && media_matches(cond, vp))
+                || (at == "@supports" && !cond.contains("not"))
+            if applies {
+                let inner = cut(s, open + 1, end)
+                parse_rules(inner, vp, mut sheet, depth + 1)
+            }
+            i = end + 1
+            continue
+        }
+        // A `;` before any `{` is debris between rules.
+        if open >= s.len() || s.byte(open) == ';' { i = open + 1; continue }
+        let end = block_end(s, open + 1)
+        let decls = parse_decls(cut(s, open + 1, end))
+        if !decls.is_empty() {
+            let block = sheet.blocks.len()
+            sheet.blocks.push(move decls)
+            for part in split_top(prelude, ',') {
+                if parse_selector(part) is .Some(sel) { sheet.rules.push(Rule { sel: move sel, block }) }
+            }
+        }
+        i = end + 1
+    }
+}
+
+priv fn add_import(prelude: str, vp: Viewport, mut sheet: Sheet) {
+    let words = split_words(prelude)
+    if words.len() < 2 { return }
+    let rest: Vec<str> = []
+    for i in 2..words.len() { rest.push(words[i].clone()) }
+    if rest.is_empty() || media_matches(std.text.join(rest, " "), vp) { sheet.imports.push(url_of(words[1])) }
+}
+
+/// The address inside `url(...)` or quotes.
+pub fn url_of(s: str) -> str from {} {
+    let v = s.trim()
+    if v.starts_with("url(") && v.ends_with(")") {
+        let inner = cut(v, 4, v.len() - 1)
+        v = inner.trim()
+    }
+    if v.len() >= 2 && (v.byte(0) == '"' || v.byte(0) == '\'') {
+        let inner = cut(v, 1, v.len() - 1)
+        return inner
+    }
+    v
+}
+
+/// Whether media query list `q` holds for a screen of size `vp`.
+pub fn media_matches(q: str, vp: Viewport) -> bool {
+    for one in split_top(lowercase(q), ',') {
+        let words = split_words(one)
+        let ok = true
+        let negate = false
+        for w in words {
+            if w == "and" || w == "only" { continue }
+            if w == "not" { negate = true; continue }
+            ok = ok && media_feature(w, vp)
+        }
+        if ok != negate { return true }
+    }
+    false
+}
+
+priv fn media_feature(w: str, vp: Viewport) -> bool {
+    if w == "all" || w == "screen" { return true }
+    if !w.starts_with("(") || !w.ends_with(")") { return false }
+    let inner = cut(w, 1, w.len() - 1)
+    let parts = split_top(inner, ':')
+    let name = parts[0].clone()
+    if parts.len() < 2 { return name == "color" || name == "hover" || name == "width" }
+    let value = parts[1].clone()
+    let px = parse_len(value, 16.0, vp)
+    let size = if px is .Some(l) { l.px } else { 0.0 }
+    if name == "min-width" { return px is .Some(_) && vp.w >= size }
+    if name == "max-width" { return px is .Some(_) && vp.w <= size }
+    if name == "min-height" { return px is .Some(_) && vp.h >= size }
+    if name == "max-height" { return px is .Some(_) && vp.h <= size }
+    if name == "orientation" { return value == (if vp.w >= vp.h { "landscape" } else { "portrait" }) }
+    value == "light" && name == "prefers-color-scheme" || value == "hover" || value == "fine" || value == "no-preference"
+}
+
+priv fn ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b >= 128 || b == '\\'
+}
+
+/// Reads an identifier at `i`, dropping escapes' backslashes.
+priv fn ident(s: str, mut i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    while i < s.len() && ident_byte(s.byte(i)) {
+        if s.byte(i) == '\\' {
+            i += 1
+            if i >= s.len() { break }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `None` for a selector with syntax this parser does not know.
+pub fn parse_selector(s: str) -> Option<Selector> {
+    let sel = Selector {}
+    let i: u64 = 0
+    let n = s.len()
+    if n == 0 { return .None }
+    let comb = Comb.Descendant
+    loop {
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        let part = Simple {}
+        let from = i
+        if !parse_simple(s, mut i, mut part, mut sel.weight) || i == from { return .None }
+        if !sel.parts.is_empty() { sel.combs.push(comb) }
+        sel.parts.push(move part)
+        while i < n && is_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        comb = .Descendant
+        let c = s.byte(i)
+        if c == '>' || c == '+' || c == '~' {
+            comb = if c == '>' { .Child } else if c == '+' { .Next } else { .Later }
+            i += 1
+        }
+    }
+    .Some(move sel)
+}
+
+priv const W_ID: u64 = 1000000
+priv const W_CLASS: u64 = 1000
+
+priv fn parse_simple(s: str, mut i: u64, mut part: Simple, mut weight: u64) -> bool {
+    let n = s.len()
+    if i < n && s.byte(i) == '*' { i += 1 }
+    else if i < n && ident_byte(s.byte(i)) {
+        part.tag = lowercase(ident(s, mut i))
+        weight += 1
+    }
+    while i < n {
+        let c = s.byte(i)
+        if c == '#' {
+            i += 1
+            part.id = ident(s, mut i)
+            if part.id.is_empty() { return false }
+            weight += W_ID
+        } else if c == '.' {
+            i += 1
+            let name = ident(s, mut i)
+            if name.is_empty() { return false }
+            part.classes.push(move name)
+            weight += W_CLASS
+        } else if c == '[' {
+            let end = s.find_from("]", i) ?? n
+            if end == n { return false }
+            part.attrs.push(attr_test(cut(s, i + 1, end)))
+            weight += W_CLASS
+            i = end + 1
+        } else if c == ':' {
+            i += 1
+            if i < n && s.byte(i) == ':' {
+                part.pseudos.push(.Never)
+                i += 1
+                let _ = ident(s, mut i)
+                if i < n && s.byte(i) == '(' { i = std.num.min(close_paren(s, i) + 1, n) }
+                continue
+            }
+            let name = lowercase(ident(s, mut i))
+            let arg: str = ""
+            if i < n && s.byte(i) == '(' {
+                let end = close_paren(s, i)
+                arg = cut(s, i + 1, end)
+                i = std.num.min(end + 1, n)
+            }
+            if name != "where" { weight += W_CLASS }
+            part.pseudos.push(pseudo(name, arg))
+        } else { break }
+    }
+    true
+}
+
+priv fn close_paren(s: str, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..s.len() {
+        if s.byte(i) == '(' { depth += 1 }
+        if s.byte(i) == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    s.len()
+}
+
+priv fn attr_test(s: str) -> AttrTest {
+    let eq = s.find("=") ?? s.len()
+    if eq == s.len() { return AttrTest { name: lowercase(s.trim()), op: .Exists, value: "" } }
+    let op = AttrOp.Equals
+    let end = eq
+    if eq > 0 {
+        let c = s.byte(eq - 1)
+        end = eq - 1
+        if c == '~' { op = .Word } else if c == '^' { op = .Prefix } else if c == '$' { op = .Suffix }
+        else if c == '*' { op = .Contains } else if c == '|' { op = .Dash } else { end = eq }
+    }
+    let name = cut(s, 0, end)
+    let raw = cut(s, eq + 1, s.len())
+    let value = raw.trim()
+    if value.ends_with(" i") || value.ends_with(" s") {
+        let cut = cut(value, 0, value.len() - 2)
+        value = cut.trim()
+    }
+    AttrTest { name: lowercase(name.trim()), op, value: url_of(value) }
+}
+
+priv fn simple_list(arg: str) -> Option<Vec<Simple>> {
+    let out: Vec<Simple> = []
+    for one in split_top(arg, ',') {
+        let part = Simple {}
+        let i: u64 = 0
+        let ignored: u64 = 0
+        if one.is_empty() || !parse_simple(one, mut i, mut part, mut ignored) || i < one.len() { return .None }
+        out.push(move part)
+    }
+    .Some(move out)
+}
+
+priv fn pseudo(name: str, arg: str) -> Pseudo {
+    if name == "root" { return .Root }
+    if name == "link" || name == "any-link" { return .Link }
+    if name == "empty" { return .Empty }
+    if name == "checked" { return .Checked }
+    if name == "disabled" { return .Disabled }
+    if name == "first-child" { return .Nth { a: 0, b: 1, of_type: false, last: false } }
+    if name == "last-child" { return .Nth { a: 0, b: 1, of_type: false, last: true } }
+    if name == "first-of-type" { return .Nth { a: 0, b: 1, of_type: true, last: false } }
+    if name == "last-of-type" { return .Nth { a: 0, b: 1, of_type: true, last: true } }
+    if name.starts_with("nth-") {
+        let (a, b) = nth_arg(arg)
+        return .Nth { a, b, of_type: name.ends_with("of-type"), last: name.starts_with("nth-last") }
+    }
+    if name == "not" {
+        // An argument this parser cannot read might match, so the whole selector must not.
+        return match simple_list(arg) { .Some(v) => .Not(v.clone()), .None => .Never }
+    }
+    if name == "is" || name == "where" || name == "matches" {
+        return match simple_list(arg) { .Some(v) => .Is(v.clone()), .None => .Never }
+    }
+    .Never
+}
+
+/// Reads `odd`, `even`, `3`, `2n`, `-n+3`.
+pub fn nth_arg(arg: str) -> (i64, i64) {
+    let s = lowercase(arg).replace(" ", "")
+    if s == "odd" { return (2, 1) }
+    if s == "even" { return (2, 0) }
+    let n = s.find("n") ?? NONE
+    if n == NONE { return (0, signed(s)) }
+    let head = cut(s, 0, n)
+    let tail = cut(s, n + 1, s.len())
+    let a: i64 = if head.is_empty() || head == "+" { 1 } else if head == "-" { -1 } else { signed(head) }
+    (a, if tail.is_empty() { 0 } else { signed(tail) })
+}
+
+priv fn signed(s: str) -> i64 {
+    let digits = s.replace("+", "")
+    let v = std.num.parse_i64(digits) ?? 0
+    std.num.clamp(v, -1000000, 1000000)
+}

@@ -1,0 +1,107 @@
+/// The document tree: nodes live in one `Vec` and refer to each other by index.
+namespace browser
+
+/// An index no node has.
+pub const NONE: u64 = std.u64.MAX
+
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+/// An element, or a text node when `tag` is empty.
+pub struct Node {
+    pub tag: str
+    pub text: str = ""
+    pub attrs: Vec<Attr> = []
+    pub parent: u64 = NONE
+    pub children: Vec<u64> = []
+}
+
+/// `nodes[0]` is always `<html>`.
+pub struct Doc {
+    pub nodes: Vec<Node> = []
+    pub head: u64 = NONE
+    pub body: u64 = NONE
+}
+
+pub fn Doc.append(mut d: Doc, parent: u64, move n: Node) -> u64 {
+    let id = d.nodes.len()
+    n.parent = parent
+    d.nodes.push(move n)
+    if parent != NONE { d.nodes[parent].children.push(id) }
+    id
+}
+
+pub fn Doc.is_text(d: Doc, id: u64) -> bool { d.nodes[id].tag.is_empty() }
+
+pub fn Doc.has_attr(d: Doc, id: u64, name: str) -> bool {
+    for a in d.nodes[id].attrs { if a.name == name { return true } }
+    false
+}
+
+/// The value of attribute `name`, or `""`.
+pub fn Doc.attr(d: Doc, id: u64, name: str) -> str {
+    for a in d.nodes[id].attrs { if a.name == name { return a.value.clone() } }
+    ""
+}
+
+/// All text below `id`, in order.
+pub fn Doc.text_of(d: Doc, id: u64) -> str {
+    let out: str = ""
+    push_text(d, id, mut out)
+    out
+}
+
+priv fn push_text(d: Doc, id: u64, mut out: str) {
+    out.push(d.nodes[id].text)
+    for c in d.nodes[id].children { push_text(d, c, mut out) }
+}
+
+/// The first element named `tag`, in document order.
+pub fn Doc.find_tag(d: Doc, tag: str) -> u64 {
+    for i in 0..d.nodes.len() { if d.nodes[i].tag == tag { return i } }
+    NONE
+}
+
+/// The nearest ancestor of `id` named `tag`.
+pub fn Doc.ancestor(d: Doc, id: u64, tag: str) -> u64 {
+    let at = d.nodes[id].parent
+    while at != NONE {
+        if d.nodes[at].tag == tag { return at }
+        at = d.nodes[at].parent
+    }
+    NONE
+}
+
+pub fn Doc.title(d: Doc) -> str {
+    let t = d.find_tag("title")
+    if t == NONE { "" } else { collapse(d.text_of(t)) }
+}
+
+/// `s` with each run of whitespace made one space, and none at the ends.
+pub fn collapse(s: str) -> str from {} {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        if i == s.len() || is_space(s.byte(i)) {
+            if i > from {
+                if !out.is_empty() { out.push(" ") }
+                let word: view str = s[from..i]
+                out.push(word)
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+/// An owned copy of bytes `a..b` of `s`.
+pub fn cut(s: str, a: u64, b: u64) -> str from {} {
+    let v: view str = s[a..b]
+    v.to_owned()
+}

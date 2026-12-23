@@ -1,0 +1,442 @@
+/// A tab: one page, its history, and what is still loading for it.
+namespace browser
+
+/// A style sheet in document order; `text` waits until it has arrived.
+priv struct Slot { url: str, text: str = "", ready: bool = false }
+
+priv struct Visit { url: str, scroll: f32 = 0.0 }
+
+/// Pixels waiting to go to the graphics card.
+pub struct Upload { pub url: str, pub w: u32, pub h: u32, pub pixels: Vec<u8> }
+
+pub struct Tab {
+    /// Tells this load's answers from those of earlier ones.
+    pub load: u64 = 0
+    pub url: str = "about:home"
+    pub title: str = ""
+    pub base: str = ""
+    pub page: Page
+    pub layout: Layout = Layout {}
+    pub scroll: f32 = 0.0
+    /// The main document has not arrived yet.
+    pub waiting: bool = false
+    pub sheets_left: u64 = 0
+    pub pics_left: u64 = 0
+    /// Which address each `<img>` shows.
+    pub sources: Map<u64, str> = Map.new()
+    pub uploads: Vec<Upload> = []
+    /// Bumped when the page changes, so pictures of the old one can be let go.
+    pub epoch: u64 = 0
+    /// Seeds the maps that hold names chosen by web pages.
+    priv key: std.crypto.SipKey
+    priv slots: Vec<Slot> = []
+    priv back: Vec<Visit> = []
+    priv ahead: Vec<Visit> = []
+    priv restyle: bool = false
+    priv relayout: bool = false
+    /// Where to scroll once the page is laid out: a fragment, or a place in history.
+    priv goto: f32 = -1.0
+    priv fragment: str = ""
+}
+
+priv const MAX_SHEETS: u64 = 60
+priv const MAX_PICS: u64 = 400
+
+pub fn Tab.new(key: std.crypto.SipKey) -> Tab {
+    Tab { key,  page: Page { doc: parse_html(""), styles: Styles {}, vp: Viewport { w: 800.0, h: 600.0 } } }
+}
+
+pub fn Tab.can_back(t: Tab) -> bool { !t.back.is_empty() }
+pub fn Tab.can_ahead(t: Tab) -> bool { !t.ahead.is_empty() }
+pub fn Tab.busy(t: Tab) -> bool { t.waiting || t.sheets_left > 0 || t.pics_left > 0 }
+
+priv fn fragment_of(url: str) -> str from {} {
+    let at = url.find("#") ?? return ""
+    cut(url, at + 1, url.len())
+}
+
+/// Goes to `url`, remembering the current page. `form` is sent as a POST.
+pub fn Tab.go(mut t: Tab, url: str, form: Option<str>, id: u64, mut jobs: Vec<Job>) {
+    // A link to another part of this page needs no fetch.
+    let here = cut(t.url, 0, t.url.find("#") ?? t.url.len())
+    let there = cut(url, 0, url.find("#") ?? url.len())
+    t.back.push(Visit { url: t.url.clone(), scroll: t.scroll })
+    if t.back.len() > 200 { let _ = try t.back.remove(0) }
+    t.ahead.clear()
+    if form is .None && url.contains("#") && here == there && !t.waiting {
+        t.url = url.clone()
+        t.fragment = fragment_of(url)
+        t.jump()
+        return
+    }
+    t.fetch(url, form, id, mut jobs)
+}
+
+/// Asks for `url` without touching history.
+pub fn Tab.fetch(mut t: Tab, url: str, form: Option<str>, id: u64, mut jobs: Vec<Job>) {
+    let from = if form is .Some(_) { t.url.clone() } else { "" }
+    t.load = id
+    t.waiting = true
+    t.sheets_left = 0
+    t.pics_left = 0
+    t.url = url.clone()
+    t.goto = -1.0
+    jobs.push(Job { load: id, what: .Page, url: url.clone(), from, form: form.clone() })
+}
+
+pub fn Tab.go_back(mut t: Tab, id: u64, mut jobs: Vec<Job>) {
+    let v = t.back.pop() ?? return
+    t.ahead.push(Visit { url: t.url.clone(), scroll: t.scroll })
+    t.fetch(v.url, .None, id, mut jobs)
+    t.goto = v.scroll
+}
+
+pub fn Tab.go_ahead(mut t: Tab, id: u64, mut jobs: Vec<Job>) {
+    let v = t.ahead.pop() ?? return
+    t.back.push(Visit { url: t.url.clone(), scroll: t.scroll })
+    t.fetch(v.url, .None, id, mut jobs)
+    t.goto = v.scroll
+}
+
+pub fn Tab.reload(mut t: Tab, id: u64, mut jobs: Vec<Job>) {
+    let at = t.scroll
+    t.fetch(t.url.clone(), .None, id, mut jobs)
+    t.goto = at
+}
+
+/// Gives up on what has not arrived.
+pub fn Tab.stop(mut t: Tab, id: u64) {
+    t.load = id
+    t.waiting = false
+    t.sheets_left = 0
+    t.pics_left = 0
+    t.restyle = true
+}
+
+/// Takes in what a worker fetched, and asks for whatever it leads to.
+pub fn Tab.take(mut t: Tab, move r: Reply, mut jobs: Vec<Job>) {
+    if r.load != t.load { return }
+    match r.what {
+        .Page => t.take_page(move r, mut jobs)
+        .Sheet => {
+            t.sheets_left = if t.sheets_left > 0 { t.sheets_left - 1 } else { 0 }
+            t.restyle = true
+            let from: u64 = 0
+            for i in 0..t.slots.len() { if !t.slots[i].ready && t.slots[i].url == r.url { t.slots[i].ready = true; t.slots[i].text = r.text.clone(); from = i } }
+            t.want_imports(from, r.final_url, mut jobs)
+        }
+        .Picture => {
+            t.pics_left = if t.pics_left > 0 { t.pics_left - 1 } else { 0 }
+            let size = PicSize { w: r.w.to_f32() / r.scale.to_f32(), h: r.h.to_f32() / r.scale.to_f32(), failed: !r.error.is_empty() }
+            for i in 0..t.page.doc.nodes.len() {
+                if t.sources.get_view(i) is .Some(url) { if url == r.url { t.page.pics.insert(i, size) } }
+            }
+            t.relayout = true
+            if r.error.is_empty() { let Reply { url, w, h, pixels, .. } = move r; t.uploads.push(Upload { url: move url, w, h, pixels: move pixels }) }
+        }
+    }
+}
+
+priv fn Tab.take_page(mut t: Tab, move r: Reply, mut jobs: Vec<Job>) {
+    t.waiting = false
+    t.epoch += 1
+    t.url = r.final_url.clone()
+    t.fragment = fragment_of(t.url)
+    t.page.doc = parse_html(r.text)
+    t.page.pics.clear()
+    t.sources.clear()
+    t.uploads.clear()
+    t.slots.clear()
+    t.layout = Layout {}
+    t.scroll = 0.0
+    t.restyle = true
+    t.title = t.page.doc.title()
+    t.base = r.final_url.clone()
+    let d = t.page.doc
+    let base_at = d.find_tag("base")
+    if base_at != NONE && d.has_attr(base_at, "href") {
+        let b = absolute(t.base, d.attr(base_at, "href"))
+        if !b.is_empty() { t.base = b }
+    }
+    let asked: Vec<str> = []
+    let slots: Vec<Slot> = []
+    let sources: Vec<(u64, str)> = []
+    for i in 0..d.nodes.len() {
+        let tag = d.nodes[i].tag.clone()
+        if tag == "style" && media_matches(d.attr(i, "media"), t.page.vp) { slots.push(Slot { url: "", text: d.text_of(i), ready: true }) }
+        else if tag == "link" && has_word(lowercase(d.attr(i, "rel")), "stylesheet") && !has_word(lowercase(d.attr(i, "rel")), "alternate") && media_matches(d.attr(i, "media"), t.page.vp) {
+            let url = absolute(t.base, d.attr(i, "href"))
+            if !url.is_empty() && slots.len() < MAX_SHEETS { slots.push(Slot { url }) }
+        } else if tag == "svg" && d.ancestor(d.nodes[i].parent, "svg") == NONE && sources.len() < MAX_PICS {
+            // The node number makes the address unique to this drawing.
+            let url = "inline:$i"
+            t.pics_left += 1
+            jobs.push(Job { load: t.load, what: .Picture, url: url.clone(), inline: svg_text(d, i, 0) })
+            asked.push(url.clone())
+            sources.push((i, move url))
+        } else if tag == "img" {
+            let src = picture_source(d, i)
+            let url = if src.is_empty() { "" } else { absolute(t.base, src) }
+            if url.is_empty() || sources.len() >= MAX_PICS { t.page.pics.insert(i, PicSize { failed: true }) }
+            else { sources.push((i, url)) }
+        }
+    }
+    for s in slots { if !s.ready { t.sheets_left += 1; jobs.push(Job { load: t.load, what: .Sheet, url: s.url.clone(), from: t.base.clone() }) } }
+    t.slots = move slots
+    for i in 0..t.slots.len() { if t.slots[i].url.is_empty() { t.want_imports(i, t.base.clone(), mut jobs) } }
+    for (i, url) in move sources {
+        if !asked.contains(url) {
+            asked.push(url.clone())
+            t.pics_left += 1
+            jobs.push(Job { load: t.load, what: .Picture, url: url.clone(), from: t.base.clone() })
+        }
+        t.sources.insert(i, move url)
+    }
+}
+
+/// SVG names whose capitals HTML parsing folds away.
+priv const SVG_NAMES: [str; 14] = [
+    "viewBox", "preserveAspectRatio", "linearGradient", "radialGradient", "gradientTransform", "gradientUnits", "spreadMethod"
+    "clipPath", "clipPathUnits", "patternUnits", "patternTransform", "textPath", "markerWidth", "markerHeight"
+]
+
+priv fn svg_name(s: str) -> str from {} {
+    for n in SVG_NAMES { if lowercase(n) == s { return n.clone() } }
+    s.clone()
+}
+
+/// The drawing at `id` written back out as a document of its own.
+priv fn svg_text(d: Doc, id: u64, depth: u64) -> str {
+    if d.is_text(id) { return escape(d.nodes[id].text) }
+    let name = svg_name(d.nodes[id].tag)
+    let out = "<$name"
+    if depth == 0 && !d.has_attr(id, "xmlns") { out.push(" xmlns=\"http://www.w3.org/2000/svg\"") }
+    for a in d.nodes[id].attrs { if !a.name.contains(":") || a.name == "xlink:href" { out.push(" ${svg_name(a.name)}=\"${escape(a.value)}\"") } }
+    out.push(">")
+    if depth < 40 { for k in d.nodes[id].children { out.push(svg_text(d, k, depth + 1)) } }
+    out.push("</$name>")
+    out
+}
+
+/// The address an `<img>` names, including the places lazy-loading scripts would look.
+priv fn picture_source(d: Doc, id: u64) -> str from {} {
+    let src = d.attr(id, "src").trim().clone()
+    let later = d.attr(id, "data-src").trim().clone()
+    if !later.is_empty() && (src.is_empty() || src.starts_with("data:")) { return later }
+    if !src.is_empty() { return src }
+    let words = split_words(d.attr(id, "srcset"))
+    if words.is_empty() { "" } else { words[0].replace(",", "") }
+}
+
+/// Puts the sheets that slot `at` imports in front of it.
+priv fn Tab.want_imports(mut t: Tab, at: u64, base: str, mut jobs: Vec<Job>) {
+    if at >= t.slots.len() || !t.slots[at].text.contains("@import") { return }
+    let sheet = parse_sheet(t.slots[at].text, t.page.vp)
+    let k = at
+    for i in sheet.imports {
+        let url = absolute(base, i)
+        if url.is_empty() || t.slots.len() >= MAX_SHEETS { continue }
+        let _ = try t.slots.insert(k, Slot { url: url.clone() })
+        k += 1
+        t.sheets_left += 1
+        jobs.push(Job { load: t.load, what: .Sheet, url: move url, from: base.clone() })
+    }
+}
+
+/// Whether `refresh` has something to do now.
+pub fn Tab.stale(t: Tab, vp: Viewport) -> bool {
+    !t.waiting && t.sheets_left == 0 && (t.restyle || t.relayout || t.page.vp.w != vp.w || t.page.vp.h != vp.h)
+}
+
+/// Brings styles and layout up to date with the page and the window.
+pub fn Tab.refresh(mut t: Tab, vp: Viewport) needs { Measure } {
+    if t.restyle || t.page.vp.w != vp.w || t.page.vp.h != vp.h {
+        t.page.vp = vp
+        let sheets: Vec<Sheet> = [parse_sheet(UA_CSS, vp)]
+        for s in t.slots { if s.ready { sheets.push(parse_sheet(s.text, vp)) } }
+        t.page.styles = compute_styles(t.page.doc, sheets, vp, t.key)
+    }
+    t.layout = lay_out(t.page)
+    t.restyle = false
+    t.relayout = false
+    if t.goto >= 0.0 { t.scroll = t.goto; if t.pics_left == 0 { t.goto = -1.0 } }
+    else if !t.fragment.is_empty() { t.jump() }
+    t.scroll_to(t.scroll)
+}
+
+priv fn Tab.jump(mut t: Tab) {
+    let want = try { std.text.from_utf8_lossy(std.enc.percent_decode_bytes(t.fragment)?.view_of()) } catch { std.Malformed { .. } => t.fragment.clone() }
+    let to: f32 = if want.is_empty() || want == "top" { 0.0 } else { -1.0 }
+    for node in 0..t.page.doc.nodes.len() {
+        let y = t.layout.anchors.lookup(node) ?? -1.0
+        if y >= 0.0 && (t.page.doc.attr(node, "id") == want || (t.page.doc.nodes[node].tag == "a" && t.page.doc.attr(node, "name") == want)) { to = y }
+    }
+    if to >= 0.0 { t.scroll_to(to) }
+}
+
+pub fn Tab.max_scroll(t: Tab) -> f32 { fmax(t.layout.height - t.page.vp.h, 0.0) }
+
+pub fn Tab.scroll_to(mut t: Tab, y: f32) { t.scroll = fclamp(y, 0.0, t.max_scroll()) }
+
+/// The user moved the page, so nothing should move it for them any more.
+pub fn Tab.scroll_by(mut t: Tab, dy: f32) {
+    t.goto = -1.0
+    t.fragment = ""
+    t.scroll_to(t.scroll + dy)
+}
+
+/// The clickable thing at window position `x, y`, or `NONE`.
+pub fn Tab.target_at(t: Tab, x: f32, y: f32) -> u64 {
+    let i = t.layout.items.len()
+    while i > 0 {
+        i -= 1
+        let it = t.layout.items[i]
+        let top = if it.fixed { it.y } else { it.y - t.scroll }
+        if x < it.x || x >= it.x + it.w || y < top || y >= top + it.h { continue }
+        if it.link != NONE { return it.link }
+        // Opaque boxes hide what is under them.
+        if it.kind == .Rect && alpha(it.color) == 255 && it.layer > 0 { return NONE }
+    }
+    NONE
+}
+
+/// What clicking `target` asks for: an address to visit, with a form to post if any.
+pub struct Trip { pub url: str, pub form: Option<str> = .None }
+
+pub fn Tab.click(mut t: Tab, target: u64) -> Option<Trip> {
+    if target >= t.layout.targets.len() { return .None }
+    let node = t.layout.targets[target].node
+    let href = t.layout.targets[target].href.clone()
+    let tag = t.page.doc.nodes[node].tag.clone()
+    if tag == "a" {
+        let url = absolute(t.base, href)
+        if url.is_empty() || !may_reach(t.url, url) { return .None }
+        return .Some(Trip { url })
+    }
+    if tag == "summary" {
+        let parent = t.page.doc.nodes[node].parent
+        t.flip(parent, "open")
+        return .None
+    }
+    let kind = lowercase(t.page.doc.attr(node, "type"))
+    if tag == "input" && kind == "checkbox" { t.flip(node, "checked"); return .None }
+    if tag == "input" && kind == "radio" {
+        let name = t.page.doc.attr(node, "name")
+        let form = t.page.doc.ancestor(node, "form")
+        for i in 0..t.page.doc.nodes.len() {
+            if t.page.doc.nodes[i].tag == "input" && lowercase(t.page.doc.attr(i, "type")) == "radio" && t.page.doc.attr(i, "name") == name && t.page.doc.ancestor(i, "form") == form {
+                drop_attr(mut t.page.doc, i, "checked")
+            }
+        }
+        t.flip(node, "checked")
+        return .None
+    }
+    if tag == "select" { t.next_option(node); return .None }
+    if kind == "submit" || kind == "image" || (tag == "button" && kind.is_empty()) { return t.submit(node) }
+    .None
+}
+
+pub fn set_attr(mut d: Doc, id: u64, name: str, value: str) {
+    for i in 0..d.nodes[id].attrs.len() { if d.nodes[id].attrs[i].name == name { d.nodes[id].attrs[i].value = value.clone(); return } }
+    d.nodes[id].attrs.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+priv fn drop_attr(mut d: Doc, id: u64, name: str) {
+    for i in 0..d.nodes[id].attrs.len() { if d.nodes[id].attrs[i].name == name { let _ = try d.nodes[id].attrs.remove(i); return } }
+}
+
+priv fn Tab.flip(mut t: Tab, id: u64, name: str) {
+    if t.page.doc.has_attr(id, name) { drop_attr(mut t.page.doc, id, name) } else { set_attr(mut t.page.doc, id, name, "") }
+    t.restyle = true
+}
+
+/// Moves a drop-down to its next choice, coming round to the first after the last.
+priv fn Tab.next_option(mut t: Tab, id: u64) {
+    let all: Vec<u64> = []
+    let at: u64 = 0
+    for i in id + 1..t.page.doc.nodes.len() {
+        if t.page.doc.nodes[i].tag != "option" || t.page.doc.ancestor(i, "select") != id { continue }
+        if t.page.doc.has_attr(i, "selected") { at = all.len() }
+        all.push(i)
+    }
+    if all.is_empty() { return }
+    for o in all { drop_attr(mut t.page.doc, o, "selected") }
+    set_attr(mut t.page.doc, all[(at + 1) % all.len()], "selected", "")
+    t.restyle = true
+}
+
+/// The text a field holds now.
+pub fn field_text(d: Doc, id: u64) -> str from {} {
+    if d.nodes[id].tag == "textarea" && !d.has_attr(id, "value") { d.text_of(id) } else { d.attr(id, "value") }
+}
+
+/// Sends the form that `node` belongs to, as if by the button `node` itself.
+pub fn Tab.submit(t: Tab, node: u64) -> Option<Trip> {
+    let d = t.page.doc
+    let form = d.ancestor(node, "form")
+    if form == NONE { return .None }
+    let out: str = ""
+    for i in form + 1..d.nodes.len() {
+        let tag = d.nodes[i].tag.clone()
+        let name = d.attr(i, "name")
+        if name.is_empty() || d.has_attr(i, "disabled") || d.ancestor(i, "form") != form { continue }
+        let kind = lowercase(d.attr(i, "type"))
+        let value: str = ""
+        if tag == "textarea" { value = field_text(d, i) }
+        else if tag == "select" {
+            let pick = NONE
+            for o in i + 1..d.nodes.len() {
+                if d.nodes[o].tag != "option" || d.ancestor(o, "select") != i { continue }
+                if pick == NONE || d.has_attr(o, "selected") { pick = o }
+            }
+            if pick == NONE { continue }
+            value = if d.has_attr(pick, "value") { d.attr(pick, "value") } else { collapse(d.text_of(pick)) }
+        }
+        else if tag == "input" || tag == "button" {
+            let button = tag == "button" || kind == "submit" || kind == "image" || kind == "button" || kind == "reset"
+            if button && i != node { continue }
+            if (kind == "checkbox" || kind == "radio") && !d.has_attr(i, "checked") { continue }
+            if kind == "file" { continue }
+            value = d.attr(i, "value")
+            if value.is_empty() && (kind == "checkbox" || kind == "radio") { value = "on" }
+        }
+        else { continue }
+        if !out.is_empty() { out.push("&") }
+        std.url.encode_form(mut out, name)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+    }
+    let action = d.attr(form, "action")
+    let url = if action.trim().is_empty() { t.url.clone() } else { absolute(t.base, action) }
+    if url.is_empty() || !may_reach(t.url, url) { return .None }
+    let bare = cut(url, 0, url.find("#") ?? url.len())
+    if lowercase(d.attr(form, "method")) == "post" { return .Some(Trip { url: bare, form: .Some(out) }) }
+    .Some(Trip { url: "${cut(bare, 0, bare.find("?") ?? bare.len())}?$out" })
+}
+
+/// The page as plain text, a line of it per line of text.
+pub fn Layout.text(l: Layout) -> str {
+    let order: Vec<u64> = []
+    for i in 0..l.items.len() { if l.items[i].kind == .Text { order.push(i) } }
+    order.sort_by { a, b =>
+        let p = l.items[a]
+        let q = l.items[b]
+        let pm = floor((p.y + p.h / 2.0) / 4.0).to_i64()
+        let qm = floor((q.y + q.h / 2.0) / 4.0).to_i64()
+        if pm == qm { p.x.to_i64().cmp(q.x.to_i64()) } else { pm.cmp(qm) }
+    }
+    let out: str = ""
+    let mid: f32 = -1.0
+    let right: f32 = 0.0
+    for i in order {
+        let it = l.items[i]
+        let m = it.y + it.h / 2.0
+        if mid >= 0.0 && m - mid > 6.0 { out.push(if m - mid > it.h * 1.4 { "\n\n" } else { "\n" }) }
+        else if mid >= 0.0 && it.x > right + it.size * 0.15 && !out.ends_with(" ") { out.push(" ") }
+        out.push(it.text)
+        mid = m
+        right = it.x + it.w
+    }
+    out.push("\n")
+    out
+}
