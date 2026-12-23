@@ -1,0 +1,273 @@
+/// Fetching: runs on worker threads, and turns an address into text or pixels.
+namespace browser
+
+@derive(Copy, Eq, Show) pub enum What { Page, Sheet, Picture }
+
+/// One thing to fetch. `load` names the page load that wants it, so late answers can be dropped.
+@derive(Show)
+pub struct Job {
+    pub load: u64
+    pub what: What
+    pub url: str
+    /// The page asking, or empty when the user did.
+    pub from: str = ""
+    /// A form to POST, already encoded.
+    pub form: Option<str> = .None
+    /// A picture written out in the page itself, so there is nothing to fetch.
+    pub inline: str = ""
+}
+
+pub struct Reply {
+    pub load: u64
+    pub what: What
+    pub url: str
+    /// The address after redirects.
+    pub final_url: str = ""
+    pub text: str = ""
+    pub pixels: Vec<u8> = []
+    pub w: u32 = 0
+    pub h: u32 = 0
+    /// Pixels to a point.
+    pub scale: u32 = 1
+    /// Why there is nothing, or empty.
+    pub error: str = ""
+}
+
+/// What came back from an address, before anyone looked inside.
+priv struct Raw {
+    url: str
+    kind: str = ""
+    bytes: Vec<u8> = []
+}
+
+@derive(Show) pub struct LoadError { pub why: str }
+
+priv const MAX_BYTES: u64 = 33554432
+
+pub const AGENT: str = "Mozilla/5.0 (compatible; BloodBrowser/0.1)"
+
+/// The part of `url` before its first `:`, in lower case.
+pub fn scheme(url: str) -> str from {} {
+    let at = url.find(":") ?? 0
+    lowercase(cut(url, 0, at))
+}
+
+priv fn is_web(url: str) -> bool { let s = scheme(url); s == "http" || s == "https" }
+
+/// Whether a page at `from` may fetch or link to `url`: the web cannot reach into local files.
+pub fn may_reach(from: str, url: str) -> bool {
+    let s = scheme(url)
+    if s == "http" || s == "https" || s == "data" { return true }
+    if s == "about" { return !is_web(from) || url == "about:blank" }
+    s == "file" && !is_web(from) && scheme(from) != "data"
+}
+
+/// `reference` as written on the page at `base`, made absolute; empty when it has no meaning.
+pub fn absolute(base: str, reference: str) -> str from {} {
+    let r = reference.trim()
+    let s = scheme(r)
+    if s == "data" || s == "about" || s == "javascript" || s == "mailto" { return r.clone() }
+    if scheme(base) == "about" || scheme(base) == "data" { if !(s == "http" || s == "https" || s == "file") { return "" } }
+    let .Ok(url) = try std.url.resolve(base, r) else { return "" }
+    url.href()
+}
+
+/// What the user typed in the address bar, as an address or a search.
+pub fn typed(text: str) -> str from {} {
+    let t = text.trim()
+    if t.is_empty() { return "about:home" }
+    let s = scheme(t)
+    if t.contains("://") || s == "about" || s == "data" || s == "file" { return t.clone() }
+    if t.starts_with("/") { return "file://$t" }
+    let host = cut(t, 0, t.find("/") ?? t.len())
+    let name = cut(host, 0, host.find(":") ?? host.len())
+    if !t.contains(" ") {
+        if name == "localhost" || name.starts_with("127.") || name.starts_with("192.168.") || name.starts_with("10.") { return "http://$t" }
+        if name.contains(".") && !name.ends_with(".") && !name.starts_with(".") { return "https://$t" }
+    }
+    let q: str = ""
+    std.url.encode_form(mut q, t)
+    "https://html.duckduckgo.com/html/?q=$q"
+}
+
+pub fn escape(s: str) -> str from {} { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+pub const HOME: str = """
+<!doctype html><title>New tab</title>
+<style>
+body { font-family: sans-serif; margin: 0; background: #f6f7f9; color: #1c2430 }
+main { max-width: 560px; margin: 90px auto; padding: 32px 36px; background: #fff; border: 1px solid #dfe3e8; border-radius: 12px }
+h1 { margin: 0 0 6px; font-size: 26px }
+p { color: #5a6675; line-height: 1.5 }
+form { display: flex; gap: 8px; margin: 20px 0 }
+input[name=q] { flex: 1; height: 32px; padding: 0 8px; font-size: 15px }
+button { background: #b3202a; color: #fff; border: 0; padding: 0 18px; font-size: 15px }
+</style>
+<main><h1>Blood Browser</h1>
+<p>Type an address above, or search the web here.</p>
+<form action="https://html.duckduckgo.com/html/"><input name=q><button>Search</button></form>
+<p>Pages are drawn without running their scripts, so sites that need JavaScript will look empty.</p></main>
+"""
+
+/// A page saying why `url` could not be shown.
+pub fn error_page(url: str, why: str) -> str {
+    "<title>Can't open page</title><style>body{font-family:sans-serif;margin:80px auto;max-width:560px;color:#1c2430}p{line-height:1.5}code{color:#5a6675}</style><h2>This page can't be opened</h2><p>${escape(why)}</p><p><code>${escape(url)}</code></p>"
+}
+
+priv fn kind_of_path(path: str) -> str {
+    let p = lowercase(path)
+    if p.ends_with(".html") || p.ends_with(".htm") || p.ends_with(".xhtml") { "text/html" }
+    else if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") || p.ends_with(".gif") || p.ends_with(".webp") || p.ends_with(".svg") { if p.ends_with(".svg") { "image/svg+xml" } else { "image/any" } }
+    else { "text/plain" }
+}
+
+priv fn data_url(url: str) -> Raw fails { LoadError } {
+    let comma = url.find(",") ?? fail LoadError { why: "This data address has no content." }
+    let head = lowercase(cut(url, 5, comma))
+    let body = try { std.enc.percent_decode_bytes(cut(url, comma + 1, url.len()))? } catch {
+        _ => fail LoadError { why: "This data address is badly encoded." }
+    }
+    let kind = if head.is_empty() || head.starts_with(";") { "text/plain$head" } else { head.clone() }
+    if !head.ends_with(";base64") { return Raw { url: url.clone(), kind: move kind, bytes: move body } }
+    let bytes = try { std.enc.base64_decode_vec_with(body.view_of(), .Standard, .Lenient)? } catch {
+        _ => fail LoadError { why: "This data address is badly encoded." }
+    }
+    Raw { url: url.clone(), kind: move kind, bytes: move bytes }
+}
+
+priv fn request(j: Job, url: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = if j.form is .Some(form) {
+        http.ClientRequest.post(url).with_text_body(form).with_header("Content-Type", "application/x-www-form-urlencoded")?
+    } else { http.ClientRequest.get(url) }
+    req.with_max_response_bytes(MAX_BYTES)
+        .with_timeout(http.ClientTimeout { connect_ms: 10000, headers_ms: 20000, total_ms: 45000, idle_ms: 15000 })
+        .with_header("User-Agent", AGENT)?
+        .with_header("Accept", if j.what == .Picture { "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.1" } else { "text/html,text/css,text/plain;q=0.9,*/*;q=0.5" })?
+        .with_header("Accept-Language", "en,*;q=0.5")?
+}
+
+/// A failed request in words for the error page.
+priv fn explain(e: http.ClientError) -> str {
+    if e is http.ClientError.Request { kind, .. } {
+        match kind {
+            http.RequestError.Dns { .. } => return "No site was found at this address."
+            http.RequestError.Connect { .. } => return "The site refused the connection, or isn't running."
+            http.RequestError.Timeout { .. } => return "The site took too long to answer."
+            _ => {}
+        }
+    }
+    "$e"
+}
+
+priv fn fetch(j: Job) -> Raw needs { http.Client, std.sys.Fs } fails { LoadError } {
+    if !j.inline.is_empty() { return Raw { url: j.url.clone(), kind: "image/svg+xml", bytes: std.bytes.of_str(j.inline) } }
+    if !j.from.is_empty() && !may_reach(j.from, j.url) { fail LoadError { why: "A web page may not open this address." } }
+    let bare = cut(j.url, 0, j.url.find("#") ?? j.url.len())
+    let s = scheme(bare)
+    if s == "about" {
+        let page = if bare == "about:blank" { "" } else { HOME }
+        return Raw { url: j.url.clone(), kind: "text/html; charset=utf-8", bytes: std.bytes.of_str(page) }
+    }
+    if s == "data" { return data_url(j.url)? }
+    if s == "file" {
+        let path = cut(bare, if bare.starts_with("file://") { 7 } else { 5 }, bare.find("?") ?? bare.len())
+        let plain = try { std.text.from_utf8_lossy(std.enc.percent_decode_bytes(path)?.view_of()) } catch { std.Malformed { .. } => path.clone() }
+        let bytes = try { std.sys.Fs.read(plain)? } catch { _ => fail LoadError { why: "There is no readable file at $plain." } }
+        return Raw { url: j.url.clone(), kind: kind_of_path(plain), bytes: move bytes }
+    }
+    if s != "http" && s != "https" { fail LoadError { why: "This browser doesn't know how to open $s: addresses." } }
+    let req = try { request(j, bare)? } catch { _ => fail LoadError { why: "This address can't be sent." } }
+    let res = try { http.execute_with_redirects(req, http.RedirectConfig { max_redirects: 10 })? } catch { e => fail LoadError { why: explain(e) } }
+    // An error page from the server is still a page; a missing picture or style sheet is not one.
+    if j.what != .Page && !res.is_ok() { fail LoadError { why: "The server answered ${res.status}." } }
+    let kind = lowercase(res.header("content-type") ?? "")
+    if res.body.is_empty() && !res.is_ok() { fail LoadError { why: "The server answered ${res.status} with nothing to show." } }
+    let hash = j.url.find("#") ?? j.url.len()
+    let http.ClientResponse { body, url, .. } = move res
+    Raw { url: "$url${cut(j.url, hash, j.url.len())}", kind: move kind, bytes: move body }
+}
+
+/// Text in whatever encoding the server, a byte-order mark or a `<meta>` names.
+pub fn decode_text(bytes: [u8], kind: str) -> str from {} {
+    if bytes.len >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { return std.text.from_utf8_lossy(bytes[3..]) }
+    let charset = charset_in(kind)
+    if charset.is_empty() {
+        let head = std.text.from_windows_1252(bytes[0..std.num.min(bytes.len, 1024)])
+        charset = charset_in(lowercase(head))
+    }
+    if charset == "iso-8859-1" || charset == "latin1" || charset == "windows-1252" || charset == "us-ascii" || charset == "iso-8859-15" {
+        return std.text.from_windows_1252(bytes)
+    }
+    if charset.is_empty() {
+        let ok = try { std.bytes.validate_utf8(bytes)?; true } catch { std.Malformed { .. } => false }
+        if !ok { return std.text.from_windows_1252(bytes) }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn charset_in(s: str) -> str from {} {
+    let at = s.find("charset=") ?? return ""
+    let from = at + 8
+    while from < s.len() && (s.byte(from) == '"' || s.byte(from) == '\'' || s.byte(from) == ' ') { from += 1 }
+    let to = from
+    while to < s.len() && !is_space(s.byte(to)) && s.byte(to) != '"' && s.byte(to) != '\'' && s.byte(to) != ';' && s.byte(to) != '>' && s.byte(to) != '/' { to += 1 }
+    cut(s, from, to)
+}
+
+/// Does `j`, reporting any failure in the reply.
+pub fn run_job(j: Job) -> Reply needs { http.Client, std.sys.Fs } {
+    try { finish(j, fetch(j)?)? } catch {
+        LoadError { why } => {
+            if j.what != .Page { Reply { load: j.load, what: j.what, url: j.url.clone(), final_url: j.url.clone(), error: move why } }
+            else { Reply { load: j.load, what: .Page, url: j.url.clone(), final_url: j.url.clone(), text: error_page(j.url, why), error: move why } }
+        }
+    }
+}
+
+priv fn finish(j: Job, move raw: Raw) -> Reply fails { LoadError } {
+    let Raw { url, kind, bytes } = move raw
+    let out = Reply { load: j.load, what: j.what, url: j.url.clone(), final_url: move url }
+    match j.what {
+        .Sheet => out.text = decode_text(bytes.view_of(), kind)
+        .Picture => {
+            if kind.contains("svg") || (!kind.starts_with("image/") && looks_like_svg(bytes.view_of())) { draw_svg(bytes.view_of(), mut out)?; return out }
+            let pic = try { image.decode(bytes.view_of(), image.Caps.default())? } catch { _ => fail LoadError { why: "Not a picture this browser can read." } }
+            let image.Image { w, h, pixels } = move pic
+            out.w = w
+            out.h = h
+            out.pixels = move pixels
+        }
+        .Page => {
+            if kind.starts_with("image/") { out.text = "<title>Picture</title><body style='margin:0;background:#222;text-align:center'><img src=\"${escape(j.url)}\">" }
+            else if kind.contains("html") || kind.contains("xml") || (kind.is_empty() && looks_like_html(bytes.view_of())) { out.text = decode_text(bytes.view_of(), kind) }
+            else if kind.is_empty() || kind.starts_with("text/") || kind.contains("json") || kind.contains("javascript") {
+                out.text = "<title>${escape(j.url)}</title><pre style='white-space:pre-wrap'>${escape(decode_text(bytes.view_of(), kind))}</pre>"
+            }
+            else { fail LoadError { why: "This is a file of type $kind (${bytes.len()} bytes), which the browser can't show." } }
+        }
+    }
+    out
+}
+
+priv fn looks_like_svg(b: [u8]) -> bool { lowercase(std.text.from_windows_1252(b[0..std.num.min(b.len, 512)])).contains("<svg") }
+
+/// Pixels to a point when drawing vector pictures, for sharp edges on dense screens.
+priv const SVG_SCALE: u64 = 2
+priv const SVG_MAX_SIDE: u64 = 2048
+
+priv fn draw_svg(b: [u8], mut out: Reply) fails { LoadError } {
+    let surface = try {
+        let natural = svg.probe_svg_viewport(b, 0, 0)?
+        let k = if natural.width * SVG_SCALE > SVG_MAX_SIDE || natural.height * SVG_SCALE > SVG_MAX_SIDE { 1 } else { SVG_SCALE }
+        out.scale = k.to_u32()
+        svg.render(b, natural.width * k, natural.height * k)?
+    } catch { _ => fail LoadError { why: "Not a picture this browser can read." } }
+    out.w = surface.width.to_u32()
+    out.h = surface.height.to_u32()
+    out.pixels = move surface.pixels
+}
+
+priv fn looks_like_html(b: [u8]) -> bool {
+    let head = lowercase(std.text.from_windows_1252(b[0..std.num.min(b.len, 512)]))
+    head.contains("<html") || head.contains("<!doctype") || head.contains("<body") || head.contains("<p") || head.contains("<div")
+}

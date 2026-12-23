@@ -1,0 +1,16 @@
+/// `browser`: a graphical web browser with its own HTML parser, CSS cascade and layout engine,
+/// drawn with `pkg/ui`.
+Package {
+    name: "browser"
+    src: "."
+    entry: "browser.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "image" }
+        Dep { name: "svg" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    ffi: Ffi {}
+}

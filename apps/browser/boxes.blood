@@ -1,0 +1,677 @@
+/// Flex, grid and table layout.
+namespace browser
+
+/// The children of a flex or grid container: elements, and text that is not blank, in `order`.
+priv fn flex_items(p: Page, id: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    parts_of(p, id, mut all, 0)
+    let out: Vec<u64> = []
+    let ordered = false
+    for k in all {
+        if p.doc.is_text(k) { if p.doc.nodes[k].text.trim().is_empty() { continue } }
+        else if p.styles.list[k].out_of_flow() { continue }
+        if p.styles.list[k].order != 0 { ordered = true }
+        out.push(k)
+    }
+    if ordered { out.sort_by { a, b => p.styles.list[a].order.cmp(p.styles.list[b].order) } }
+    out
+}
+
+/// Queues the positioned children, which take no space of their own.
+priv fn queue_loose(p: Page, mut c: Ctx, id: u64, x: f32, y: f32, link: u64) {
+    let all: Vec<u64> = []
+    parts_of(p, id, mut all, 0)
+    for k in all { if !p.doc.is_text(k) && p.styles.list[k].out_of_flow() { c.pending.push(Pending { id: k, x, y, link }) } }
+}
+
+/// The intrinsic size of a flex item, which may be bare text.
+priv fn item_size(p: Page, mut c: Ctx, id: u64) -> Size needs { Measure } {
+    if p.doc.is_text(id) { run_size(p, mut c, [id]) } else { intrinsic(p, mut c, id) }
+}
+
+@derive(Copy) priv struct Room { l: f32 = 0.0, r: f32 = 0.0, t: f32 = 0.0, b: f32 = 0.0, auto_l: bool = false, auto_r: bool = false }
+
+priv fn margins(p: Page, id: u64, base: f32) -> Room {
+    if p.doc.is_text(id) { return Room {} }
+    let m = p.styles.list[id].margin
+    Room { l: m[LEFT].of(base, 0.0), r: m[RIGHT].of(base, 0.0), t: m[TOP].of(base, 0.0), b: m[BOTTOM].of(base, 0.0), auto_l: m[LEFT].auto, auto_r: m[RIGHT].auto }
+}
+
+/// Lays out one item at the origin into its own list; answers its items and height.
+priv fn item_box(p: Page, mut c: Ctx, id: u64, w: f32, min_h: f32, parent: u64, link: u64) -> (Vec<Item>, f32) needs { Measure } {
+    let kept = std.mem.replace(mut c.out, [])
+    let anchors = c.anchors.len()
+    let h = if p.doc.is_text(id) { lines(p, mut c, parent, [id], 0.0, 0.0, w, link) } else { box(p, mut c, id, 0.0, 0.0, w, min_h, link) }
+    let _ = anchors
+    let made = std.mem.replace(mut c.out, move kept)
+    (move made, h)
+}
+
+/// Where `n` items start and how far apart they stand when `free` is left over.
+priv fn spread(how: Align, free: f32, n: u64) -> (f32, f32) {
+    if free <= 0.0 || n == 0 { return (if how == .Center { free / 2.0 } else if how == .End { free } else { 0.0 }, 0.0) }
+    let k = n.to_f32()
+    match how {
+        .Center => (free / 2.0, 0.0)
+        .End => (free, 0.0)
+        .Between => (0.0, if n > 1 { free / (k - 1.0) } else { 0.0 })
+        .Around => (free / k / 2.0, free / k)
+        .Evenly => (free / (k + 1.0), free / (k + 1.0))
+        _ => (0.0, 0.0)
+    }
+}
+
+priv fn own_align(p: Page, id: u64, st: Style) -> Align {
+    if p.doc.is_text(id) { return st.items }
+    if p.styles.list[id].self_align is .Some(a) { a } else { st.items }
+}
+
+/// Moves `made` into the page at `x, y`, stretched to `h` when asked.
+priv fn drop_in(p: Page, mut c: Ctx, move made: Vec<Item>, id: u64, x: f32, y: f32, h: f32) {
+    if !made.is_empty() && made[0].node == id && made[0].kind == .Rect && h > made[0].h {
+        let old = made[0].h
+        let more = h - old
+        // A button keeps its label in the middle.
+        if !p.doc.is_text(id) && p.doc.nodes[id].tag == "button" { shift(mut made, 1, 0.0, more / 2.0) }
+        for i in 0..made.len() {
+            if made[i].node != id || made[i].kind != .Rect { continue }
+            // The box and its side borders grow; the bottom border moves down.
+            if made[i].h == old { made[i].h = h } else if made[i].y > 0.0 { made[i].y += more }
+        }
+    }
+    let start = c.out.len()
+    c.out.append_move(move made)
+    shift(mut c.out, start, x, y)
+}
+
+priv fn flex(p: Page, mut c: Ctx, id: u64, x: f32, y: f32, w: f32, tall: f32, link: u64) -> f32 needs { Measure } {
+    let st = p.styles.list[id]
+    let kids = flex_items(p, id)
+    queue_loose(p, mut c, id, x, y, link)
+    if st.reverse { kids.reverse() }
+    if st.column { return column(p, mut c, id, kids, x, y, w, tall, link) }
+    let n = kids.len()
+    let base: Vec<f32> = []
+    let least: Vec<f32> = []
+    for k in kids {
+        let size = item_size(p, mut c, k)
+        let m = margins(p, k, w)
+        let around = m.l + m.r
+        let b = size.max - around
+        if !p.doc.is_text(k) {
+            let ks = p.styles.list[k]
+            let e = edges(ks, w)
+            let extra = if ks.border_box { 0.0 } else { e[LEFT] + e[RIGHT] }
+            if !ks.basis.auto { b = fmax(ks.basis.of(w, 0.0) + extra, e[LEFT] + e[RIGHT]) }
+            else if !ks.width.auto { b = wanted_width(ks, w, b) }
+            b = wanted_width(Style { width: AUTO, ..ks }, w, b)
+            // A box that clips, or was told its width, may shrink below its content.
+            least.push(if ks.clips { 0.0 } else if !ks.width.auto { fmin(size.min - around, b) } else { size.min - around })
+        } else { least.push(size.min) }
+        base.push(b)
+    }
+    let cur = y
+    let i: u64 = 0
+    while i < n {
+        // Take as many as fit when wrapping, else all.
+        let j = i
+        let used: f32 = 0.0
+        while j < n {
+            let m = margins(p, kids[j], w)
+            let need = base[j] + m.l + m.r + (if j > i { st.gap_x } else { 0.0 })
+            if st.wrap && j > i && used + need > w + 0.5 { break }
+            used += need
+            j += 1
+        }
+        let free = w - used
+        let widths: Vec<f32> = []
+        for k in i..j { widths.push(base[k]) }
+        if free > 0.0 { grow(p, kids, i, w, free, mut widths) } else if free < 0.0 { shrink(p, kids, i, least, -free, mut widths) }
+        used = st.gap_x * (j - i - 1).to_f32()
+        let autos: u64 = 0
+        for k in i..j {
+            let m = margins(p, kids[k], w)
+            used += widths[k - i] + m.l + m.r
+            if m.auto_l { autos += 1 }
+            if m.auto_r { autos += 1 }
+        }
+        let made: Vec<Vec<Item>> = []
+        let heights: Vec<f32> = []
+        let line_h = if tall >= 0.0 && !st.wrap { tall } else { 0.0 }
+        for k in i..j {
+            let (items, h) = item_box(p, mut c, kids[k], widths[k - i], 0.0, id, link)
+            let m = margins(p, kids[k], w)
+            line_h = fmax(line_h, h + m.t + m.b)
+            made.push(move items)
+            heights.push(h)
+        }
+        let left = w - used
+        let share = if autos > 0 && left > 0.0 { left / autos.to_f32() } else { 0.0 }
+        // Automatic margins take the free space before `justify-content` sees it.
+        let (at, apart) = spread(if share > 0.0 { .Start } else { st.justify }, left, j - i)
+        if st.reverse && st.justify == .Start && share == 0.0 { at = fmax(left, 0.0) }
+        for k in i..j {
+            let kid = kids[k]
+            let m = margins(p, kid, w)
+            if m.auto_l { at += share }
+            let room = line_h - heights[k - i] - m.t - m.b
+            let how = own_align(p, kid, st)
+            let dy = match how { .Center => room / 2.0, .End => room, _ => 0.0 }
+            let fill = if how == .Stretch && !p.doc.is_text(kid) { if p.styles.list[kid].height.auto { line_h - m.t - m.b } else { 0.0 } } else { 0.0 }
+            let items = std.mem.replace(mut made[k - i], [])
+            drop_in(p, mut c, move items, kid, x + at + m.l, cur + m.t + dy, fill)
+            at += widths[k - i] + m.l + m.r + st.gap_x + apart
+            if m.auto_r { at += share }
+        }
+        cur += line_h
+        i = j
+        if i < n { cur += st.gap_y }
+    }
+    cur - y
+}
+
+priv fn grow(p: Page, kids: Vec<u64>, from: u64, w: f32, free: f32, mut widths: Vec<f32>) {
+    let left = free
+    let done: Vec<bool> = Vec.filled(widths.len(), false)
+    // An item that reaches its maximum gives the rest back to the others.
+    for _ in 0..4u64 {
+        let total: f32 = 0.0
+        for k in 0..widths.len() { if !done[k] && !p.doc.is_text(kids[from + k]) { total += p.styles.list[kids[from + k]].grow } }
+        if total <= 0.0 || left <= 0.1 { return }
+        let part = left / fmax(total, 1.0)
+        for k in 0..widths.len() {
+            if done[k] || p.doc.is_text(kids[from + k]) { continue }
+            let ks = p.styles.list[kids[from + k]]
+            let want = widths[k] + part * ks.grow
+            let got = fmax(wanted_width(Style { width: AUTO, ..ks }, w, want), widths[k])
+            if got < want { done[k] = true }
+            left -= got - widths[k]
+            widths[k] = got
+        }
+    }
+}
+
+priv fn shrink(p: Page, kids: Vec<u64>, from: u64, least: Vec<f32>, over: f32, mut widths: Vec<f32>) {
+    let left = over
+    for _ in 0..4u64 {
+        let total: f32 = 0.0
+        for k in 0..widths.len() {
+            if widths[k] > least[from + k] { total += widths[k] * factor(p, kids[from + k]) }
+        }
+        if total <= 0.0 || left <= 0.1 { return }
+        let part = left / total
+        for k in 0..widths.len() {
+            if widths[k] <= least[from + k] { continue }
+            let to = fmax(widths[k] - widths[k] * factor(p, kids[from + k]) * part, least[from + k])
+            left -= widths[k] - to
+            widths[k] = to
+        }
+    }
+}
+
+priv fn factor(p: Page, id: u64) -> f32 { if p.doc.is_text(id) { 1.0 } else { p.styles.list[id].shrink } }
+
+priv fn column(p: Page, mut c: Ctx, id: u64, kids: Vec<u64>, x: f32, y: f32, w: f32, tall: f32, link: u64) -> f32 needs { Measure } {
+    let st = p.styles.list[id]
+    let made: Vec<Vec<Item>> = []
+    let widths: Vec<f32> = []
+    let heights: Vec<f32> = []
+    let used: f32 = 0.0
+    let grows: f32 = 0.0
+    for k in kids {
+        let m = margins(p, k, w)
+        let room = fmax(w - m.l - m.r, 0.0)
+        let fills = own_align(p, k, st) == .Stretch && !m.auto_l && !m.auto_r
+        let bw = if p.doc.is_text(k) { fmin(item_size(p, mut c, k).max + 0.5, room) }
+            else if fills && !replaced(p.doc.nodes[k].tag) { wanted_width(p.styles.list[k], w, room) }
+            else { shrink_width(p, mut c, k, room) }
+        let (items, h) = item_box(p, mut c, k, bw, 0.0, id, link)
+        used += h + m.t + m.b + (if made.is_empty() { 0.0 } else { st.gap_y })
+        if !p.doc.is_text(k) { grows += p.styles.list[k].grow }
+        made.push(move items)
+        widths.push(bw)
+        heights.push(h)
+    }
+    let free = if tall >= 0.0 { tall - used } else { 0.0 }
+    let (at, apart) = spread(if grows > 0.0 { .Start } else { st.justify }, free, kids.len())
+    let cur = y + fmax(at, 0.0)
+    for i in 0..kids.len() {
+        let k = kids[i]
+        let m = margins(p, k, w)
+        let more = if grows > 0.0 && free > 0.0 && !p.doc.is_text(k) { free * p.styles.list[k].grow / grows } else { 0.0 }
+        let room = w - m.l - m.r - widths[i]
+        let how = own_align(p, k, st)
+        let dx = if m.auto_l && m.auto_r { room / 2.0 } else if m.auto_l { room } else { match how { .Center => room / 2.0, .End => room, _ => 0.0 } }
+        let items = std.mem.replace(mut made[i], [])
+        drop_in(p, mut c, move items, k, x + m.l + dx, cur + m.t, if more > 0.0 { heights[i] + more } else { 0.0 })
+        cur += heights[i] + more + m.t + m.b + apart
+        if i + 1 < kids.len() { cur += st.gap_y }
+    }
+    fmax(cur - y, fmin(used, HUGE))
+}
+
+/// The tracks of `grid-template-columns` for a container `w` wide, with `repeat()` written out.
+priv fn track_list(spec: str, em: f32, w: f32, gap: f32, vp: Viewport) -> Vec<str> {
+    let tracks: Vec<str> = []
+    for t in split_words(spec) {
+        if !t.starts_with("repeat(") { if !t.starts_with("[") { tracks.push(t.clone()) }; continue }
+        let args = split_top(cut(t, 7, t.len() - 1), ',')
+        if args.len() < 2 { continue }
+        let rest = [args[i].clone() for i in 1..args.len()]
+        let inner = split_words(std.text.join(rest, ","))
+        let times: u64 = if number(args[0]) is .Some(k) { fclamp(k, 1.0, 100.0).to_u64() } else {
+            let each: f32 = 0.0
+            for q in inner { each += fmax(track_min(q, em, w, vp), 1.0) + gap }
+            fclamp(floor((w + gap) / fmax(each, 1.0)), 1.0, 100.0).to_u64()
+        }
+        for _ in 0..times { for q in inner { if tracks.len() < MAX_TRACKS { tracks.push(q.clone()) } } }
+    }
+    tracks
+}
+
+/// How wide each track comes out. `content` is what stands in each, for tracks sized by it.
+priv fn track_sizes(tracks: Vec<str>, content: Vec<Size>, em: f32, w: f32, gap: f32, vp: Viewport) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let shares: Vec<f32> = []
+    let least: Vec<f32> = []
+    let autos: u64 = 0
+    for i in 0..tracks.len() {
+        let has = content[i]
+        let lo = tracks[i].clone()
+        let hi = tracks[i].clone()
+        if hi.starts_with("minmax(") {
+            let ends = split_top(cut(hi, 7, hi.len() - 1), ',')
+            lo = ends[0].clone()
+            hi = ends[ends.len() - 1].clone()
+        }
+        let share: f32 = 0.0
+        let floor_at: f32 = if parse_len(lo, em, vp) is .Some(l) { if l.auto { has.min } else { fmax(l.of(w, 0.0), 0.0) } } else { has.min }
+        let size = floor_at
+        if hi.ends_with("fr") { share = number(cut(hi, 0, hi.len() - 2)) ?? 1.0 }
+        else if hi == "min-content" { size = fmax(has.min, floor_at) }
+        else if hi == "auto" || hi == "max-content" || hi.starts_with("fit-content") { size = fmax(has.max, floor_at); if hi == "auto" { autos += 1 } }
+        else if parse_len(hi, em, vp) is .Some(l) { size = fmax(l.of(w, 0.0), floor_at) }
+        out.push(size)
+        shares.push(share)
+        least.push(floor_at)
+    }
+    let gaps = gap * (fmax(tracks.len().to_f32(), 1.0) - 1.0)
+    // Shared tracks split what is left; one whose content needs more keeps that much.
+    for _ in 0..4u64 {
+        let used = gaps
+        let total: f32 = 0.0
+        for i in 0..out.len() { if shares[i] > 0.0 { total += shares[i] } else { used += out[i] } }
+        if total <= 0.0 { break }
+        let part = fmax(w - used, 0.0) / fmax(total, 1.0)
+        let again = false
+        for i in 0..out.len() {
+            if shares[i] <= 0.0 { continue }
+            out[i] = part * shares[i]
+            if out[i] < least[i] { out[i] = least[i]; shares[i] = 0.0; again = true }
+        }
+        if !again { return out }
+    }
+    let used = gaps
+    for s in out { used += s }
+    if used > w + 0.5 {
+        // Tracks sized by content give way, down to their least.
+        let slack: f32 = 0.0
+        for i in 0..out.len() { slack += out[i] - least[i] }
+        let part = if slack > 0.0 { fmin((used - w) / slack, 1.0) } else { 0.0 }
+        for i in 0..out.len() { out[i] -= (out[i] - least[i]) * part }
+    } else if autos > 0 {
+        for i in 0..out.len() { if tracks[i] == "auto" { out[i] += (w - used) / autos.to_f32() } }
+    }
+    out
+}
+
+priv const MAX_TRACKS: u64 = 200
+
+priv fn track_min(t: str, em: f32, w: f32, vp: Viewport) -> f32 {
+    let one = if t.starts_with("minmax(") { split_top(cut(t, 7, t.len() - 1), ',')[0].clone() } else { t.clone() }
+    if parse_len(one, em, vp) is .Some(l) { l.of(w, 100.0) } else { 100.0 }
+}
+
+/// A place in the grid, counted from 0.
+@derive(Copy) priv struct Spot { row: u64 = 0, col: u64 = 0, rows: u64 = 1, cols: u64 = 1 }
+
+/// The rows of `grid-template-areas`, each a list of names.
+priv fn area_rows(s: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let q = s.byte(i)
+        i += 1
+        if q != '"' && q != '\'' { continue }
+        let end = i
+        while end < s.len() && s.byte(end) != q { end += 1 }
+        out.push(split_words(cut(s, i, end)))
+        i = end + 1
+    }
+    out
+}
+
+priv fn area_spot(rows: Vec<Vec<str>>, name: str) -> Option<Spot> {
+    let found: Option<Spot> = .None
+    for r in 0..rows.len() { for c in 0..rows[r].len() {
+        if rows[r][c] != name { continue }
+        let s = found ?? Spot { row: r, col: c }
+        found = .Some(Spot { row: s.row, col: std.num.min(s.col, c), rows: r + 1 - s.row, cols: std.num.max(s.col + s.cols, c + 1) - std.num.min(s.col, c) })
+    } }
+    found
+}
+
+/// Start and length on one axis; the start is `NONE` when it is automatic.
+priv fn axis(l: Lines, count: u64) -> (u64, u64) {
+    let from = if l.from < 0 { std.num.max(count.to_i64() + 2 + l.from, 1) } else { l.from }
+    let to = if l.to < 0 { std.num.max(count.to_i64() + 2 + l.to, 1) } else { l.to }
+    if from > 0 && to > from { return ((from - 1).to_u64(), (to - from).to_u64()) }
+    if from > 0 { return ((from - 1).to_u64(), l.span) }
+    if to > 1 { let len = std.num.min(l.span, (to - 1).to_u64()); return ((to - 1).to_u64() - len, len) }
+    (NONE, l.span)
+}
+
+/// Which cells are taken, row by row.
+priv struct Taken { priv cols: u64, priv cells: Vec<bool> = [] }
+
+priv fn is_free(t: Taken, s: Spot) -> bool {
+    for r in s.row..s.row + s.rows { for c in s.col..s.col + s.cols {
+        let at = r * t.cols + c
+        if at < t.cells.len() && t.cells[at] { return false }
+    } }
+    true
+}
+
+priv fn occupy(mut t: Taken, s: Spot) {
+    while t.cells.len() < (s.row + s.rows) * t.cols { t.cells.push(false) }
+    for r in s.row..s.row + s.rows { for c in s.col..s.col + s.cols { t.cells[r * t.cols + c] = true } }
+}
+
+/// Gives every item its cells: named and numbered ones first, the rest in reading order.
+priv fn place(p: Page, kids: Vec<u64>, areas: Vec<Vec<str>>, cols: u64) -> Vec<Spot> {
+    let taken = Taken { cols }
+    let spots: Vec<Spot> = []
+    let open: Vec<bool> = []
+    for k in kids {
+        let s = Spot { row: NONE, col: NONE }
+        if !p.doc.is_text(k) {
+            let ks = p.styles.list[k]
+            let named: Option<Spot> = if ks.area == NONE { .None } else { area_spot(areas, p.styles.columns[ks.area]) }
+            if named is .Some(a) { s = a } else {
+                let (row, rows) = axis(ks.row, areas.len())
+                let (col, wide) = axis(ks.col, cols)
+                s = Spot { row, col, rows, cols: std.num.min(wide, cols) }
+                if col != NONE { s.col = std.num.min(col, cols - 1); s.cols = std.num.min(s.cols, cols - s.col) }
+            }
+        }
+        let fixed = s.row != NONE && s.col != NONE
+        if fixed { occupy(mut taken, s) }
+        open.push(!fixed)
+        spots.push(s)
+    }
+    let row: u64 = 0
+    let col: u64 = 0
+    for i in 0..spots.len() {
+        if !open[i] { continue }
+        let s = spots[i]
+        if s.row != NONE {
+            // Only the column is open: the first gap in the row.
+            s.col = 0
+            while s.col + s.cols < cols && !is_free(taken, s) { s.col += 1 }
+        } else if s.col != NONE {
+            if s.col < col { row += 1 }
+            s.row = row
+            while !is_free(taken, s) { s.row += 1 }
+            row = s.row
+            col = s.col + s.cols
+        } else {
+            loop {
+                if col + s.cols > cols { row += 1; col = 0 }
+                s.row = row
+                s.col = col
+                if is_free(taken, s) { break }
+                col += 1
+            }
+            col = s.col + s.cols
+        }
+        occupy(mut taken, s)
+        spots[i] = s
+    }
+    spots
+}
+
+priv fn grid(p: Page, mut c: Ctx, id: u64, x: f32, y: f32, w: f32, link: u64) -> f32 needs { Measure } {
+    let st = p.styles.list[id]
+    let kids = flex_items(p, id)
+    queue_loose(p, mut c, id, x, y, link)
+    let areas = if st.areas == NONE { [] } else { area_rows(p.styles.columns[st.areas]) }
+    let tracks = if st.columns == NONE { [] } else { track_list(p.styles.columns[st.columns], st.size, w, st.gap_x, p.vp) }
+    for a in areas { while tracks.len() < std.num.min(a.len(), MAX_TRACKS) { tracks.push("auto") } }
+    if tracks.is_empty() { tracks.push("minmax(0,1fr)") }
+    for a in mut areas { while a.len() > tracks.len() { let _ = try a.pop() } }
+    let spots = place(p, kids, areas, tracks.len())
+    let content = [Size {} for _ in tracks]
+    let rows = areas.len()
+    for i in 0..kids.len() {
+        let s = spots[i]
+        rows = std.num.max(rows, s.row + s.rows)
+        if s.cols != 1 { continue }
+        let need = item_size(p, mut c, kids[i])
+        content[s.col] = Size { min: fmax(content[s.col].min, need.min), max: fmax(content[s.col].max, need.max) }
+    }
+    let cols = track_sizes(tracks, content, st.size, w, st.gap_x, p.vp)
+    let total = st.gap_x * (cols.len() - 1).to_f32()
+    for q in cols { total += q }
+    let (start, apart) = spread(st.justify, fmax(w - total, 0.0), cols.len())
+    let lefts: Vec<f32> = []
+    let at = x + start
+    for q in cols { lefts.push(at); at += q + st.gap_x + apart }
+
+    let made: Vec<Vec<Item>> = []
+    let heights: Vec<f32> = []
+    let tall: Vec<f32> = Vec.filled(rows, 0.0)
+    for i in 0..kids.len() {
+        let k = kids[i]
+        let s = spots[i]
+        let last = s.col + s.cols - 1
+        let cell = lefts[last] + cols[last] - lefts[s.col]
+        let m = margins(p, k, cell)
+        let room = fmax(cell - m.l - m.r, 0.0)
+        let bw = if p.doc.is_text(k) { room } else if replaced(p.doc.nodes[k].tag) { shrink_width(p, mut c, k, room) } else { wanted_width(p.styles.list[k], cell, room) }
+        let (items, h) = item_box(p, mut c, k, bw, 0.0, id, link)
+        if s.rows == 1 { tall[s.row] = fmax(tall[s.row], h + m.t + m.b) }
+        made.push(move items)
+        heights.push(h)
+    }
+    // What a taller item needs beyond its rows goes to the last of them.
+    for i in 0..kids.len() {
+        let s = spots[i]
+        if s.rows == 1 { continue }
+        let m = margins(p, kids[i], w)
+        let have = st.gap_y * (s.rows - 1).to_f32()
+        for r in s.row..s.row + s.rows { have += tall[r] }
+        tall[s.row + s.rows - 1] += fmax(heights[i] + m.t + m.b - have, 0.0)
+    }
+    let tops: Vec<f32> = []
+    let cur = y
+    for h in tall { tops.push(cur); cur += h + st.gap_y }
+    for i in 0..kids.len() {
+        let k = kids[i]
+        let s = spots[i]
+        let last = s.row + s.rows - 1
+        let cell = tops[last] + tall[last] - tops[s.row]
+        let last_col = s.col + s.cols - 1
+        let m = margins(p, k, lefts[last_col] + cols[last_col] - lefts[s.col])
+        let how = own_align(p, k, st)
+        let room = cell - heights[i] - m.t - m.b
+        let dy = match how { .Center => room / 2.0, .End => room, _ => 0.0 }
+        let items = std.mem.replace(mut made[i], [])
+        let stretch = how == .Stretch && (p.doc.is_text(k) || p.styles.list[k].height.auto)
+        drop_in(p, mut c, move items, k, lefts[s.col] + m.l, tops[s.row] + m.t + dy, if stretch { cell - m.t - m.b } else { 0.0 })
+    }
+    if tall.is_empty() { 0.0 } else { cur - y - st.gap_y }
+}
+
+// ---- Tables ----
+
+@derive(Copy) priv struct Cell { id: u64, row: u64, col: u64, cols: u64, rows: u64 }
+
+priv struct Grid {
+    rows: Vec<u64> = []
+    cells: Vec<Cell> = []
+    cols: u64 = 0
+    captions: Vec<u64> = []
+}
+
+priv fn table_rows(p: Page, id: u64, mut g: Grid, depth: u64) {
+    let kids: Vec<u64> = []
+    parts_of(p, id, mut kids, 0)
+    for k in kids {
+        if p.doc.is_text(k) { continue }
+        match p.styles.list[k].display {
+            .Row => g.rows.push(k)
+            .RowGroup => { if depth < 5 { table_rows(p, k, mut g, depth + 1) } }
+            _ => g.captions.push(k)
+        }
+    }
+}
+
+priv fn span_of(d: Doc, id: u64, name: str, most: f32) -> u64 { fclamp(number(d.attr(id, name)) ?? 1.0, 1.0, most).to_u64() }
+
+/// Finds which grid slots each cell covers.
+priv fn table_grid(p: Page, id: u64) -> Grid {
+    let g = Grid {}
+    table_rows(p, id, mut g, 0)
+    // How many more rows each column is taken by a cell from above.
+    let taken: Vec<u64> = []
+    for r in 0..g.rows.len() {
+        let kids: Vec<u64> = []
+        parts_of(p, g.rows[r], mut kids, 0)
+        let col: u64 = 0
+        let before = taken.clone()
+        for k in kids {
+            if p.doc.is_text(k) && p.doc.nodes[k].text.trim().is_empty() { continue }
+            if p.doc.is_text(k) { continue }
+            while col < taken.len() && taken[col] > 0 { col += 1 }
+            let cols = span_of(p.doc, k, "colspan", 100.0)
+            let rows = std.num.min(span_of(p.doc, k, "rowspan", 1000.0), g.rows.len() - r)
+            while taken.len() < col + cols { taken.push(0); before.push(0) }
+            for q in col..col + cols { taken[q] = rows }
+            g.cells.push(Cell { id: k, row: r, col, cols, rows })
+            col += cols
+        }
+        for q in 0..taken.len() { if taken[q] > 0 { taken[q] -= 1 } }
+    }
+    g.cols = taken.len()
+    g
+}
+
+/// The narrowest and widest each column can usefully be; negative `max` never happens here.
+priv fn column_sizes(p: Page, mut c: Ctx, g: Grid, spacing: f32) -> Vec<Size> needs { Measure } {
+    let out: Vec<Size> = Vec.filled(g.cols, Size { min: 0.0, max: 0.0 })
+    for cell in g.cells {
+        let s = natural(p, mut c, cell.id)
+        if cell.cols == 1 { out[cell.col] = Size { min: fmax(out[cell.col].min, s.min), max: fmax(out[cell.col].max, s.max) } }
+    }
+    for cell in g.cells {
+        if cell.cols == 1 { continue }
+        let s = natural(p, mut c, cell.id)
+        let gaps = spacing * (cell.cols - 1).to_f32()
+        let min: f32 = gaps
+        let max: f32 = gaps
+        for q in cell.col..cell.col + cell.cols { min += out[q].min; max += out[q].max }
+        let k = cell.cols.to_f32()
+        let more = fmax(s.min - min, 0.0) / k
+        let wide = fmax(s.max - max, 0.0) / k
+        for q in cell.col..cell.col + cell.cols { out[q] = Size { min: out[q].min + more, max: fmax(out[q].max + wide, out[q].min + more) } }
+    }
+    out
+}
+
+priv fn table_size(p: Page, mut c: Ctx, id: u64) -> Size needs { Measure } {
+    let g = table_grid(p, id)
+    let st = p.styles.list[id]
+    let gap = if st.collapse { 0.0 } else { st.spacing }
+    let s = Size { min: gap, max: gap }
+    for q in column_sizes(p, mut c, g, gap) { s = Size { min: s.min + q.min + gap, max: s.max + q.max + gap } }
+    for k in g.captions { s.min = fmax(s.min, intrinsic(p, mut c, k).min) }
+    s
+}
+
+priv fn table(p: Page, mut c: Ctx, id: u64, x: f32, y: f32, w: f32, link: u64) -> f32 needs { Measure } {
+    let st = p.styles.list[id]
+    let gap = if st.collapse { 0.0 } else { st.spacing }
+    let g = table_grid(p, id)
+    let cur = y
+    for k in g.captions { cur += box(p, mut c, k, x, cur, w, 0.0, link) }
+    if g.cols == 0 { return cur - y }
+    let sizes = column_sizes(p, mut c, g, gap)
+    let avail = fmax(w - gap * (g.cols + 1).to_f32(), 0.0)
+    // Percentage columns take their share before the rest divide what remains.
+    let widths: Vec<f32> = Vec.filled(g.cols, -1.0)
+    let left = avail
+    for cell in g.cells {
+        let cs = p.styles.list[cell.id]
+        if cell.cols == 1 && cs.width.pct > 0.0 {
+            let want = fmax(cs.width.pct * avail / 100.0, sizes[cell.col].min)
+            if want > widths[cell.col] { left -= want - fmax(widths[cell.col], 0.0); widths[cell.col] = want }
+        }
+    }
+    let min: f32 = 0.0
+    let max: f32 = 0.0
+    for q in 0..g.cols { if widths[q] < 0.0 { min += sizes[q].min; max += sizes[q].max } }
+    for q in 0..g.cols {
+        if widths[q] >= 0.0 { continue }
+        let s = sizes[q]
+        widths[q] = if left >= max { if max > 0.0 { s.max * left / max } else { left / g.cols.to_f32() } }
+            else if left <= min { s.min }
+            else { s.min + (left - min) * (s.max - s.min) / fmax(max - min, 0.01) }
+    }
+    let lefts: Vec<f32> = []
+    let at = x + gap
+    for q in widths { lefts.push(at); at += q + gap }
+
+    // Lay every cell out, then find the row heights they need.
+    let made: Vec<Vec<Item>> = []
+    let heights: Vec<f32> = []
+    let rows: Vec<f32> = []
+    for r in g.rows { let rs = p.styles.list[r]; rows.push(if rs.height.auto || rs.height.pct > 0.0 { 0.0 } else { rs.height.px }) }
+    for cell in g.cells {
+        let cw = gap * (cell.cols - 1).to_f32()
+        for q in cell.col..cell.col + cell.cols { cw += widths[q] }
+        let (items, h) = item_box(p, mut c, cell.id, cw, 0.0, id, link)
+        if cell.rows == 1 { rows[cell.row] = fmax(rows[cell.row], h) }
+        made.push(move items)
+        heights.push(h)
+    }
+    for i in 0..g.cells.len() {
+        let cell = g.cells[i]
+        if cell.rows == 1 { continue }
+        let have = gap * (cell.rows - 1).to_f32()
+        for r in cell.row..cell.row + cell.rows { have += rows[r] }
+        if heights[i] > have { rows[cell.row + cell.rows - 1] += heights[i] - have }
+    }
+    let tops: Vec<f32> = []
+    cur += gap
+    for r in 0..rows.len() {
+        tops.push(cur)
+        let rs = p.styles.list[g.rows[r]]
+        if alpha(rs.bg) > 0 { c.out.push(Item { kind: .Rect, x, y: cur, w, h: rows[r], color: rs.bg, layer: c.layer }) }
+        if p.doc.has_attr(g.rows[r], "id") { c.anchors.push((g.rows[r], cur)) }
+        cur += rows[r] + gap
+    }
+    for i in 0..g.cells.len() {
+        let cell = g.cells[i]
+        let h = gap * (cell.rows - 1).to_f32()
+        for r in cell.row..cell.row + cell.rows { h += rows[r] }
+        let cs = p.styles.list[cell.id]
+        // Cells center their content unless told otherwise.
+        let room = h - heights[i]
+        let dy = match cs.valign { .Top => 0.0, .Bottom => room, _ => room / 2.0 }
+        let items = std.mem.replace(mut made[i], [])
+        if items.len() > 1 { shift(mut items, 1, 0.0, dy) }
+        // Separate border strips already sit on the unstretched box; the box itself fills the row.
+        drop_in(p, mut c, move items, cell.id, lefts[cell.col], tops[cell.row], h)
+    }
+    cur - y
+}

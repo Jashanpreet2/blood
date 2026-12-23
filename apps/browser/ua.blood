@@ -1,0 +1,56 @@
+/// The style sheet every page starts from.
+namespace browser
+
+pub const UA_CSS: str = """
+html, body, address, article, aside, blockquote, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption,
+figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, main, menu, nav, ol, optgroup, p, pre,
+search, section, summary, ul, noscript { display: block }
+head, title, meta, link, style, script, base, template, datalist, area, param, source, track, noframes, dialog:not([open]),
+[hidden], input[type=hidden], rp, audio, canvas, frameset, colgroup, col, optgroup, option { display: none }
+body { margin: 8px }
+p, dl { margin: 1em 0 }
+ul, ol, menu, dir { margin: 1em 0; padding-left: 40px }
+ul ul, ul ol, ol ul, ol ol { margin: 0 }
+ul, menu, dir { list-style-type: disc }
+ul ul, ol ul { list-style-type: circle }
+ol { list-style-type: decimal }
+li { display: list-item }
+dd { margin-left: 40px }
+blockquote, figure { margin: 1em 40px }
+h1 { font-size: 2em; margin: .67em 0; font-weight: bold }
+h2 { font-size: 1.5em; margin: .83em 0; font-weight: bold }
+h3 { font-size: 1.17em; margin: 1em 0; font-weight: bold }
+h4 { margin: 1.33em 0; font-weight: bold }
+h5 { font-size: .83em; margin: 1.67em 0; font-weight: bold }
+h6 { font-size: .67em; margin: 2.33em 0; font-weight: bold }
+b, strong, th, optgroup { font-weight: bold }
+i, em, cite, dfn, var, address { font-style: italic }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+code, kbd, samp, tt, pre, listing, xmp { font-family: monospace; font-size: .8125em }
+pre code, pre kbd, pre samp, pre tt { font-size: 1em }
+pre, listing, xmp { white-space: pre; margin: 1em 0 }
+small { font-size: .83em }
+big { font-size: 1.2em }
+sub { vertical-align: sub; font-size: .83em }
+sup { vertical-align: super; font-size: .83em }
+mark { background: #ff0; color: #000 }
+center { text-align: center }
+a:link { color: #0645ad; text-decoration: underline }
+hr { border-top: 1px solid #999; margin: 8px 0 }
+table { display: table; border-spacing: 2px; line-height: normal; text-align: left; white-space: normal }
+caption { display: table-caption; text-align: center }
+thead, tbody, tfoot { display: table-row-group }
+tr { display: table-row }
+td, th { display: table-cell; padding: 1px }
+th { text-align: center }
+details:not([open]) > :not(summary) { display: none }
+nobr { white-space: nowrap }
+fieldset { border: 1px solid #c0c0c0; margin: 0 2px; padding: 6px 12px 10px }
+img, input, textarea, select, button, svg, video, iframe, object, embed, meter, progress { display: inline-block }
+input, textarea, select, button { font-family: sans-serif; font-size: 13.333px; font-weight: normal; line-height: normal;
+  color: #000; text-align: left; white-space: normal; text-transform: none }
+button, input[type=submit], input[type=button], input[type=reset] { background: #efefef; border: 1px solid #8f8f8f;
+  border-radius: 3px; padding: 3px 9px; text-align: center }
+input, textarea, select { background: #fff; border: 1px solid #8f8f8f; border-radius: 2px }
+"""

@@ -1,0 +1,1123 @@
+/// Layout: turns a styled document into positioned drawing items for one page width.
+namespace browser
+
+/// How wide text is; `main` asks the window's fonts and tests use fixed advances.
+pub service Measure {
+    fn width(text: str, size: f32, face: u8) -> f32
+}
+
+/// Every character is half as wide as the font is tall.
+pub layer Measure.Fixed: Measure {
+    fn width(text: str, size: f32, face: u8) -> f32 {
+        let n: f32 = 0.0
+        for _ in text.chars() { n += 1.0 }
+        n * size * 0.5
+    }
+}
+
+/// `family * 4 + bold + 2 * italic`.
+pub fn Style.face(s: Style) -> u8 { s.family * 4 + (if s.bold { 1 } else { 0 }) + (if s.italic { 2 } else { 0 }) }
+
+@derive(Copy, Eq) pub enum Kind { Rect, Text, Image, Field }
+
+/// One thing to draw, in page coordinates. `Field` marks where a live text field goes.
+pub struct Item {
+    pub kind: Kind
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub color: u32 = CLEAR
+    pub radius: f32 = 0.0
+    pub border_w: f32 = 0.0
+    pub border_c: u32 = CLEAR
+    pub text: str = ""
+    pub size: f32 = 0.0
+    pub face: u8 = 0
+    /// The element it came from.
+    pub node: u64 = NONE
+    /// Index in `Layout.targets`, or `NONE`.
+    pub link: u64 = NONE
+    /// Positioned boxes draw above everything in lower layers.
+    pub layer: u64 = 0
+    pub fixed: bool = false
+}
+
+/// What a click does: follow `href`, or act on form control `node` when `href` is empty.
+pub struct Target {
+    pub href: str = ""
+    pub node: u64 = NONE
+}
+
+/// A picture by its natural size in points; zero until it has loaded.
+@derive(Copy) pub struct PicSize { pub w: f32 = 0.0, pub h: f32 = 0.0, pub failed: bool = false }
+
+pub struct Page {
+    pub doc: Doc
+    pub styles: Styles
+    pub vp: Viewport
+    /// Sizes of pictures by the `<img>` node that shows them.
+    pub pics: Map<u64, PicSize> = Map.new()
+}
+
+pub struct Layout {
+    pub items: Vec<Item> = []
+    pub targets: Vec<Target> = []
+    pub height: f32 = 0.0
+    pub width: f32 = 0.0
+    /// Where elements with an `id` or `name` begin, for `#fragment` links.
+    pub anchors: Map<u64, f32> = Map.new()
+}
+
+@derive(Copy) priv struct Float { left: bool, x: f32, y: f32, right: f32, bottom: f32 }
+
+/// An out-of-flow box waiting for its containing block, with where it would have stood.
+@derive(Copy) priv struct Pending { id: u64, x: f32, y: f32, link: u64 }
+
+priv struct Ctx {
+    out: Vec<Item> = []
+    targets: Vec<Target> = []
+    floats: Vec<Float> = []
+    pending: Vec<Pending> = []
+    anchors: Vec<(u64, f32)> = []
+    /// Memo of `intrinsic`; `max < 0` where unknown.
+    sizes: Vec<Size> = []
+    layer: u64 = 0
+    top_layer: u64 = 0
+    depth: u64 = 0
+}
+
+/// The narrowest and widest a box wants to be.
+@derive(Copy) priv struct Size { min: f32 = 0.0, max: f32 = -1.0 }
+
+/// A laid-out run of flow content: its height and the margin hanging below it.
+@derive(Copy) priv struct Flow { h: f32, margin: f32 = 0.0 }
+
+priv const HUGE: f32 = 1000000.0
+
+pub fn lay_out(p: Page) -> Layout needs { Measure } {
+    let c = Ctx { sizes: Vec.filled(p.doc.nodes.len(), Size {}) }
+    let w = p.vp.w
+    let root = p.styles.list[0]
+    let h = box(p, mut c, 0, 0.0, 0.0, w, fmax(p.vp.h, 0.0), NONE)
+    settle(p, mut c, 0, 0.0, 0.0, w, h)
+    // The root's background, or the body's, covers the whole window.
+    let canvas = if alpha(root.bg) > 0 { root.bg } else { p.styles.list[p.doc.body].bg }
+    let out = Layout { height: h, width: w }
+    if alpha(canvas) > 0 { out.items.push(Item { kind: .Rect, x: 0.0, y: 0.0, w, h: HUGE, color: canvas, fixed: true }) }
+    for it in c.out {
+        if it.fixed { continue }
+        out.height = fmax(out.height, it.y + it.h)
+        out.width = fmax(out.width, fmin(it.x + it.w, w * 4.0))
+    }
+    out.items.append_move(move c.out)
+    out.targets = move c.targets
+    for (id, y) in c.anchors { if !out.anchors.contains(id) { out.anchors.insert(id, y) } }
+    // Boxes in upper layers come last; within a layer, document order is kept.
+    let any = false
+    for it in out.items { if it.layer > 0 { any = true } }
+    if any { out.items.sort_by { a, b => a.layer.cmp(b.layer) } }
+    out
+}
+
+priv fn edges(s: Style, base: f32) -> [f32; 4] {
+    let e: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 { e[i] = fmax(s.pad[i].of(base, 0.0), 0.0) + s.border(i) }
+    e
+}
+
+/// The border-box width `st` asks for inside `base`, or `none`.
+priv fn wanted_width(st: Style, base: f32, none: f32) -> f32 {
+    let e = edges(st, base)
+    let extra = if st.border_box { 0.0 } else { e[LEFT] + e[RIGHT] }
+    let w = if st.width.auto { none } else { fmax(st.width.of(base, 0.0) + extra, e[LEFT] + e[RIGHT]) }
+    if !st.max_w.auto { w = fmin(w, st.max_w.of(base, 0.0) + extra) }
+    if !st.min_w.auto { w = fmax(w, st.min_w.of(base, 0.0) + extra) }
+    fmax(w, 0.0)
+}
+
+priv fn replaced(tag: str) -> bool {
+    tag == "img" || tag == "input" || tag == "textarea" || tag == "select" || tag == "svg" || tag == "video"
+        || tag == "iframe" || tag == "object" || tag == "embed" || tag == "meter" || tag == "progress"
+}
+
+priv fn is_button(d: Doc, id: u64) -> bool {
+    let kind = lowercase(d.attr(id, "type"))
+    d.nodes[id].tag == "input" && (kind == "submit" || kind == "button" || kind == "reset" || kind == "image")
+}
+
+/// The label of a button made with `<input>`.
+pub fn button_label(d: Doc, id: u64) -> str {
+    let v = d.attr(id, "value")
+    if !v.is_empty() { return v }
+    if lowercase(d.attr(id, "type")) == "reset" { "Reset" } else { "Submit" }
+}
+
+/// Text kept as typed by the user; `main` keeps it in the `value` attribute.
+pub fn select_text(d: Doc, id: u64) -> str {
+    let first = NONE
+    for i in id + 1..d.nodes.len() {
+        if d.nodes[i].tag != "option" || d.ancestor(i, "select") != id { continue }
+        if first == NONE || d.has_attr(i, "selected") { first = i }
+        if d.has_attr(i, "selected") { break }
+    }
+    if first == NONE { "" } else { collapse(d.text_of(first)) }
+}
+
+/// The border-box size of a replaced element inside `base`.
+priv fn replaced_size(p: Page, id: u64, base: f32) -> (f32, f32) needs { Measure } {
+    let st = p.styles.list[id]
+    let d = p.doc
+    let e = edges(st, base)
+    let ex = e[LEFT] + e[RIGHT]
+    let ey = e[TOP] + e[BOTTOM]
+    let tag = d.nodes[id].tag.clone()
+    let w: f32 = 0.0
+    let h: f32 = 0.0
+    let ratio: f32 = 0.0
+    if tag == "img" || (tag == "svg" && (p.pics.lookup(id) ?? PicSize {}).w > 0.0) {
+        let pic = p.pics.lookup(id) ?? PicSize {}
+        w = pic.w
+        h = pic.h
+        if h > 0.0 { ratio = w / h }
+        if w == 0.0 && pic.failed {
+            let alt = d.attr(id, "alt")
+            if !alt.is_empty() { w = Measure.width(alt, st.size, st.face()); h = st.line_height() }
+        }
+    } else if tag == "input" {
+        let kind = lowercase(d.attr(id, "type"))
+        if kind == "checkbox" || kind == "radio" { return (13.0, 13.0) }
+        if is_button(d, id) { w = Measure.width(button_label(d, id), st.size, st.face()); h = st.line_height() }
+        else {
+            let cols = number(d.attr(id, "size")) ?? 20.0
+            w = fclamp(cols, 1.0, 200.0) * st.size * 0.6
+            h = st.line_height() + 4.0
+        }
+    } else if tag == "textarea" {
+        w = fclamp(number(d.attr(id, "cols")) ?? 20.0, 1.0, 200.0) * st.size * 0.6
+        h = fclamp(number(d.attr(id, "rows")) ?? 2.0, 1.0, 100.0) * st.line_height() + 4.0
+    } else if tag == "select" {
+        w = Measure.width(select_text(d, id), st.size, st.face()) + 28.0
+        h = st.line_height() + 4.0
+    } else if tag == "svg" { w = 24.0; h = 24.0; ratio = 1.0 }
+    else if tag == "meter" || tag == "progress" { w = 160.0; h = 16.0 }
+    else { w = 300.0; h = 150.0; ratio = 2.0 }
+    let have_w = !st.width.auto
+    let have_h = !st.height.auto && st.height.pct == 0.0
+    let inner_x = if st.border_box { 0.0 } else { ex }
+    let inner_y = if st.border_box { 0.0 } else { ey }
+    let bw = w + ex
+    let bh = h + ey
+    if have_h { bh = st.height.px + inner_y; if !have_w && ratio > 0.0 { bw = (bh - ey) * ratio + ex } }
+    if have_w { bw = st.width.of(base, w) + inner_x; if !have_h && ratio > 0.0 { bh = (bw - ex) / ratio + ey } }
+    let limit = if st.max_w.auto { HUGE } else { st.max_w.of(base, HUGE) + inner_x }
+    if bw > limit {
+        if ratio > 0.0 && (!have_h || !have_w) { bh = (limit - ex) / ratio + ey }
+        bw = limit
+    }
+    if !st.min_w.auto { bw = fmax(bw, st.min_w.of(base, 0.0)) }
+    if !st.max_h.auto && st.max_h.pct == 0.0 && bh > st.max_h.px {
+        bh = st.max_h.px
+        if ratio > 0.0 && !have_w { bw = (bh - ey) * ratio + ex }
+    }
+    (fmax(bw, 0.0), fmax(bh, 0.0))
+}
+
+priv fn skipped(p: Page, id: u64) -> bool { p.styles.list[id].display == .None || p.styles.list[id].hidden }
+
+/// The children of `id` that take part in its layout, with `display: contents` seen through.
+priv fn parts_of(p: Page, id: u64, mut out: Vec<u64>, depth: u64) {
+    for k in p.doc.nodes[id].children {
+        if skipped(p, k) { continue }
+        if p.styles.list[k].display == .Contents && depth < 20 { parts_of(p, k, mut out, depth + 1) } else { out.push(k) }
+    }
+}
+
+/// Whether `id` lies in lines of text rather than forming a block.
+priv fn in_line(p: Page, id: u64) -> bool {
+    if p.doc.is_text(id) { return true }
+    let st = p.styles.list[id]
+    (st.display == .Inline || st.atomic) && st.float == .None && !st.out_of_flow()
+}
+
+/// Whether an inline element holds a block, so must itself be laid out as one.
+priv fn holds_block(p: Page, id: u64, depth: u64) -> bool {
+    if depth > 30 || p.doc.is_text(id) || p.styles.list[id].atomic { return false }
+    for k in p.doc.nodes[id].children {
+        if skipped(p, k) || p.doc.is_text(k) { continue }
+        let st = p.styles.list[k]
+        if st.float != .None || st.out_of_flow() { continue }
+        if !in_line(p, k) || holds_block(p, k, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn shift(mut items: Vec<Item>, from: u64, dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 { return }
+    for i in from..items.len() {
+        items[i].x += dx
+        items[i].y += dy
+    }
+}
+
+/// The link or control `id` starts, or `outer`.
+priv fn target_of(p: Page, mut c: Ctx, id: u64, outer: u64) -> u64 {
+    let d = p.doc
+    let tag = d.nodes[id].tag.clone()
+    if tag == "a" && d.has_attr(id, "href") { c.targets.push(Target { href: d.attr(id, "href"), node: id }) }
+    else if tag == "button" || tag == "select" || tag == "input" || tag == "summary" { c.targets.push(Target { node: id }) }
+    else { return outer }
+    c.targets.len() - 1
+}
+
+/// Whether `id` keeps its children's margins and floats to itself.
+priv fn is_root(p: Page, id: u64) -> bool {
+    let s = p.styles.list[id]
+    id == 0 || s.atomic || s.clips || s.float != .None || s.out_of_flow() || !(s.display is .Block | .ListItem | .Inline)
+}
+
+/// Lays out the border box of `id` at `x, y`, `w` wide and at least `min_h` tall; answers its height.
+priv fn box(p: Page, mut c: Ctx, id: u64, x: f32, y: f32, w: f32, min_h: f32, outer: u64) -> f32 needs { Measure } {
+    if c.depth > 400 { return 0.0 }
+    c.depth += 1
+    defer { c.depth -= 1 }
+    let st = p.styles.list[id]
+    let d = p.doc
+    let link = target_of(p, mut c, id, outer)
+    if d.has_attr(id, "id") || d.has_attr(id, "name") { c.anchors.push((id, y)) }
+    let e = edges(st, w)
+    let saved_layer = c.layer
+    if st.position != .Static { c.top_layer += 1; c.layer = c.top_layer }
+    if st.position == .Relative && !st.out_of_flow() { c.layer = saved_layer }
+    let at = c.out.len()
+    let waiting = c.pending.len()
+    let drawn = st.visible && id != 0
+    // The background goes in first and gets its height once the content is known.
+    c.out.push(Item {
+        kind: .Rect, x, y, w, h: 0.0, color: if drawn && id != d.body && !st.masked { st.bg } else { CLEAR }
+        radius: st.radius, node: id, link, layer: c.layer
+    })
+    let cx = x + e[LEFT]
+    let cy = y + e[TOP]
+    let cw = fmax(w - e[LEFT] - e[RIGHT], 0.0)
+    let root = is_root(p, id)
+    let kept: Vec<Float> = []
+    if root { kept = std.mem.replace(mut c.floats, []) }
+    let inner: f32 = 0.0
+    if replaced(d.nodes[id].tag) {
+        let (_, h) = replaced_size(p, id, w)
+        inner = fmax(h - e[TOP] - e[BOTTOM], 0.0)
+        control(p, mut c, id, cx, cy, cw, inner, link)
+    } else {
+        inner = match st.display {
+            .Flex => flex(p, mut c, id, cx, cy, cw, fixed_height(st, e), link)
+            .Grid => grid(p, mut c, id, cx, cy, cw, link)
+            .Table => table(p, mut c, id, cx, cy, cw, link)
+            _ => {
+                let f = flow(p, mut c, id, cx, cy, cw, link)
+                // A margin that cannot leave the box is part of it.
+                if root || e[BOTTOM] > 0.0 { f.h + fmax(f.margin, 0.0) } else { f.h }
+            }
+        }
+        if root { for f in c.floats { inner = fmax(inner, f.bottom - cy) } }
+    }
+    if root { c.floats = move kept }
+    let h = inner + e[TOP] + e[BOTTOM]
+    let extra = if st.border_box { 0.0 } else { e[TOP] + e[BOTTOM] }
+    if !replaced(d.nodes[id].tag) {
+        if !st.height.auto && st.height.pct == 0.0 {
+            h = fmax(st.height.px + extra, e[TOP] + e[BOTTOM])
+            if st.display is .Cell | .Table | .Row { h = fmax(h, inner + e[TOP] + e[BOTTOM]) }
+        }
+        if !st.max_h.auto && st.max_h.pct == 0.0 { h = fmin(h, st.max_h.px + extra) }
+        if !st.min_h.auto && st.min_h.pct == 0.0 { h = fmax(h, st.min_h.px + extra) }
+    }
+    h = fmax(h, min_h)
+    c.out[at].h = h
+    if d.nodes[id].tag == "button" { shift(mut c.out, at + 1, 0.0, fmax(h - inner - e[TOP] - e[BOTTOM], 0.0) / 2.0) }
+    if drawn { borders(mut c, at, st, x, y, w, h, link) }
+    if st.position != .Static && id != 0 { settle(p, mut c, waiting, x, y, w, h) }
+    if st.clips && st.height.auto == false { clip(mut c.out, at + 1, x, y, w, h) }
+    if st.position == .Relative && id != 0 {
+        let dx = if !st.inset[LEFT].auto { st.inset[LEFT].of(w, 0.0) } else { -st.inset[RIGHT].of(w, 0.0) }
+        let dy = if !st.inset[TOP].auto { st.inset[TOP].of(h, 0.0) } else { -st.inset[BOTTOM].of(h, 0.0) }
+        shift(mut c.out, at, dx, dy)
+    }
+    c.layer = saved_layer
+    h
+}
+
+priv fn fixed_height(st: Style, e: [f32; 4]) -> f32 {
+    let h = if !st.height.auto && st.height.pct == 0.0 { st.height.px } else if !st.min_h.auto && st.min_h.pct == 0.0 { st.min_h.px } else { return -1.0 }
+    if st.border_box { fmax(h - e[TOP] - e[BOTTOM], 0.0) } else { h }
+}
+
+/// Drops what lies wholly outside a box of fixed height that clips.
+priv fn clip(mut items: Vec<Item>, from: u64, x: f32, y: f32, w: f32, h: f32) {
+    for i in from..items.len() {
+        if items[i].y >= y + h - 1.0 || items[i].y + items[i].h <= y || items[i].x >= x + w || items[i].x + items[i].w <= x {
+            items[i].w = 0.0
+            items[i].h = 0.0
+            items[i].y = y
+            items[i].x = x
+        } else if items[i].kind == .Rect {
+            items[i].h = fmin(items[i].h, y + h - items[i].y)
+        }
+    }
+}
+
+priv fn borders(mut c: Ctx, at: u64, st: Style, x: f32, y: f32, w: f32, h: f32, link: u64) {
+    let t = st.border(TOP)
+    let r = st.border(RIGHT)
+    let b = st.border(BOTTOM)
+    let l = st.border(LEFT)
+    let same = t == r && r == b && b == l && st.border_c[0] == st.border_c[1] && st.border_c[1] == st.border_c[2] && st.border_c[2] == st.border_c[3]
+    if same {
+        c.out[at].border_w = t
+        c.out[at].border_c = st.border_c[0]
+        return
+    }
+    let layer = c.layer
+    let node = c.out[at].node
+    if t > 0.0 { c.out.push(Item { kind: .Rect, x, y, w, h: t, color: st.border_c[TOP], link, layer, node }) }
+    if b > 0.0 { c.out.push(Item { kind: .Rect, x, y: y + h - b, w, h: b, color: st.border_c[BOTTOM], link, layer, node }) }
+    if l > 0.0 { c.out.push(Item { kind: .Rect, x, y, w: l, h, color: st.border_c[LEFT], link, layer, node }) }
+    if r > 0.0 { c.out.push(Item { kind: .Rect, x: x + w - r, y, w: r, h, color: st.border_c[RIGHT], link, layer, node }) }
+}
+
+/// Lays out the out-of-flow boxes found since `from` against the box they are positioned in.
+priv fn settle(p: Page, mut c: Ctx, from: u64, x: f32, y: f32, w: f32, h: f32) needs { Measure } {
+    let i = from
+    while i < c.pending.len() {
+        let one = c.pending[i]
+        i += 1
+        let st = p.styles.list[one.id]
+        if st.position == .Fixed && from > 0 { continue }
+        let window = st.position == .Fixed
+        let bx: f32 = if window { 0.0 } else { x }
+        let by: f32 = if window { 0.0 } else { y }
+        let bw = if window { p.vp.w } else { w }
+        let bh = if window { p.vp.h } else { h }
+        let ml = st.margin[LEFT].of(bw, 0.0)
+        let mr = st.margin[RIGHT].of(bw, 0.0)
+        let l = st.inset[LEFT]
+        let r = st.inset[RIGHT]
+        let fill = if !l.auto && !r.auto { bw - l.of(bw, 0.0) - r.of(bw, 0.0) - ml - mr } else {
+            fmin(intrinsic(p, mut c, one.id).max, bw)
+        }
+        let width = wanted_width(st, bw, fmax(fill, 0.0))
+        if replaced(p.doc.nodes[one.id].tag) { width = replaced_size(p, one.id, bw).0 }
+        let px = if !l.auto { bx + l.of(bw, 0.0) + ml } else if !r.auto { bx + bw - r.of(bw, 0.0) - mr - width } else { one.x + ml }
+        let t = st.inset[TOP]
+        let b = st.inset[BOTTOM]
+        let py = if !t.auto { by + t.of(bh, 0.0) } else { one.y }
+        let start = c.out.len()
+        let tall = if !t.auto && !b.auto { fmax(bh - t.of(bh, 0.0) - b.of(bh, 0.0), 0.0) } else { 0.0 }
+        let top = py + st.margin[TOP].of(bw, 0.0)
+        let hh = box(p, mut c, one.id, px, top, width, tall, one.link)
+        if t.auto && !b.auto { shift(mut c.out, start, 0.0, by + bh - b.of(bh, 0.0) - hh - top) }
+        if st.position == .Fixed { for k in start..c.out.len() { c.out[k].fixed = true } }
+    }
+    // Fixed boxes stay for the root, which is the window.
+    if from == 0 { c.pending.clear(); return }
+    let keep = from
+    for k in from..c.pending.len() {
+        let one = c.pending[k]
+        if p.styles.list[one.id].position == .Fixed { c.pending[keep] = one; keep += 1 }
+    }
+    c.pending.truncate(keep)
+}
+
+/// Draws a replaced element's own content into its content box.
+priv fn control(p: Page, mut c: Ctx, id: u64, x: f32, y: f32, w: f32, h: f32, link: u64) needs { Measure } {
+    let d = p.doc
+    let st = p.styles.list[id]
+    if !st.visible { return }
+    let tag = d.nodes[id].tag.clone()
+    let layer = c.layer
+    let label: str = ""
+    let center = false
+    if tag == "img" || tag == "svg" {
+        let pic = p.pics.lookup(id) ?? PicSize {}
+        if pic.failed { label = d.attr(id, "alt") }
+        else { c.out.push(Item { kind: .Image, x, y, w, h, node: id, link, layer, radius: st.radius }); return }
+    } else if tag == "input" {
+        let kind = lowercase(d.attr(id, "type"))
+        if kind == "checkbox" || kind == "radio" {
+            if d.has_attr(id, "checked") {
+                c.out.push(Item { kind: .Rect, x: x + 2.0, y: y + 2.0, w: w - 4.0, h: h - 4.0, color: 0x0060dfff, radius: if kind == "radio" { 10.0 } else { 1.0 }, link, layer })
+            }
+            return
+        }
+        if !is_button(d, id) { c.out.push(Item { kind: .Field, x, y, w, h, node: id, size: st.size, color: st.color, layer }); return }
+        label = button_label(d, id)
+        center = true
+    } else if tag == "textarea" { c.out.push(Item { kind: .Field, x, y, w, h, node: id, size: st.size, color: st.color, layer }); return }
+    else if tag == "select" { label = "${select_text(d, id)} \u{25be}" }
+    else if tag == "progress" || tag == "meter" {
+        let max = number(d.attr(id, "max")) ?? 1.0
+        let part = if max > 0.0 { fclamp((number(d.attr(id, "value")) ?? 0.0) / max, 0.0, 1.0) } else { 0.0 }
+        c.out.push(Item { kind: .Rect, x, y: y + h * 0.25, w, h: h * 0.5, color: 0xe0e0e0ff, radius: 3.0, layer })
+        c.out.push(Item { kind: .Rect, x, y: y + h * 0.25, w: w * part, h: h * 0.5, color: 0x0060dfff, radius: 3.0, layer })
+        return
+    } else if tag == "video" || tag == "iframe" || tag == "object" || tag == "embed" {
+        c.out.push(Item { kind: .Rect, x, y, w, h, color: 0x80808030, border_w: 1.0, border_c: 0x80808080, layer })
+        return
+    }
+    if label.is_empty() { return }
+    let tw = Measure.width(label, st.size, st.face())
+    let lh = st.line_height()
+    let tx = if center { x + fmax((w - tw) / 2.0, 0.0) } else { x + (if tag == "select" { 4.0 } else { 0.0 }) }
+    text_item(mut c, st, tx, y + (h - lh) / 2.0 + lh / 2.0 + st.size * 0.35, tw, label, id, link)
+}
+
+/// How far the baseline lies below the middle of a line, in ems, for each font family.
+priv const DROP: [f32; 3] = [0.3375, 0.3465, 0.2665]
+
+/// Pushes text whose baseline is at `base`.
+priv fn text_item(mut c: Ctx, st: Style, x: f32, base: f32, w: f32, text: str, node: u64, link: u64) {
+    let h = st.size * 1.4
+    let thick = fmax(st.size / 16.0, 1.0)
+    c.out.push(Item {
+        kind: .Text, x, y: base - st.size * DROP[st.family.to_u64()] - h / 2.0, w, h, color: st.color, text: text.clone(), size: st.size
+        face: st.face(), node, link, layer: c.layer
+    })
+    if st.strike { c.out.push(Item { kind: .Rect, x, y: floor(base - st.size * 0.28), w, h: thick, color: st.color, layer: c.layer }) }
+    if st.underline { c.out.push(Item { kind: .Rect, x, y: floor(base + st.size * 0.12), w, h: thick, color: st.color, link, layer: c.layer }) }
+}
+
+/// The free span of `x..right` beside the floats that reach line `y..y + h`.
+priv fn beside(c: Ctx, x: f32, right: f32, y: f32, h: f32) -> (f32, f32) {
+    let l = x
+    let r = right
+    for f in c.floats {
+        if f.bottom <= y || f.y >= y + fmax(h, 1.0) { continue }
+        if f.left { l = fmax(l, f.right) } else { r = fmin(r, f.x) }
+    }
+    (l, r)
+}
+
+/// The bottom of the first float below `y`, or `y` when none reaches past it.
+priv fn next_gap(c: Ctx, y: f32) -> f32 {
+    let best = HUGE * 10.0
+    for f in c.floats { if f.bottom > y { best = fmin(best, f.bottom) } }
+    if best > HUGE * 5.0 { y } else { best }
+}
+
+priv fn cleared(c: Ctx, side: Side, y: f32) -> f32 {
+    let out = y
+    for f in c.floats {
+        if side == .Both || (side == .Left && f.left) || (side == .Right && !f.left) { out = fmax(out, f.bottom) }
+    }
+    out
+}
+
+/// Border-box width of a box that shrinks to its content.
+priv fn shrink_width(p: Page, mut c: Ctx, id: u64, avail: f32) -> f32 needs { Measure } {
+    let st = p.styles.list[id]
+    if replaced(p.doc.nodes[id].tag) { return replaced_size(p, id, avail).0 }
+    if !st.width.auto { return wanted_width(st, avail, avail) }
+    let s = natural(p, mut c, id)
+    wanted_width(st, avail, fmax(fmin(s.max, avail), fmin(s.min, avail)))
+}
+
+priv fn place_float(p: Page, mut c: Ctx, id: u64, x: f32, right: f32, from: f32, link: u64) needs { Measure } {
+    let st = p.styles.list[id]
+    let avail = right - x
+    let ml = st.margin[LEFT].of(avail, 0.0)
+    let mr = st.margin[RIGHT].of(avail, 0.0)
+    let mt = st.margin[TOP].of(avail, 0.0)
+    let mb = st.margin[BOTTOM].of(avail, 0.0)
+    let w = shrink_width(p, mut c, id, fmax(avail - ml - mr, 0.0))
+    let start = c.out.len()
+    let h = box(p, mut c, id, 0.0, 0.0, w, 0.0, link)
+    let y = cleared(c, st.clear, from)
+    // A float never rises above one placed before it.
+    for f in c.floats { y = fmax(y, f.y) }
+    let whole = w + ml + mr
+    loop {
+        let (l, r) = beside(c, x, right, y, h + mt + mb)
+        let next = next_gap(c, y)
+        if r - l >= whole - 0.5 || next <= y {
+            let fx = if st.float == .Left { l } else { r - whole }
+            shift(mut c.out, start, fx + ml, y + mt)
+            c.floats.push(Float { left: st.float == .Left, x: fx, y, right: fx + whole, bottom: y + h + mt + mb })
+            return
+        }
+        y = next
+    }
+}
+
+/// Adjoining margins: the larger wins, and negative ones pull back.
+priv fn join(a: f32, b: f32) -> f32 {
+    if a >= 0.0 && b >= 0.0 { fmax(a, b) } else if a < 0.0 && b < 0.0 { fmin(a, b) } else { a + b }
+}
+
+/// The margin above `id` once its first child's margin has joined it.
+priv fn top_margin(p: Page, id: u64, base: f32, depth: u64) -> f32 {
+    let st = p.styles.list[id]
+    let own = st.margin[TOP].of(base, 0.0)
+    if depth > 40 || is_root(p, id) || edges(st, base)[TOP] > 0.0 || replaced(p.doc.nodes[id].tag) { return own }
+    let kids: Vec<u64> = []
+    parts_of(p, id, mut kids, 0)
+    for k in kids {
+        if p.doc.is_text(k) && p.doc.nodes[k].text.trim().is_empty() { continue }
+        let ks = p.styles.list[k]
+        if ks.float != .None || ks.out_of_flow() { continue }
+        if in_line(p, k) && !holds_block(p, k, 0) { return own }
+        return join(own, top_margin(p, k, base, depth + 1))
+    }
+    own
+}
+
+/// Lays out blocks and lines down the page.
+priv fn flow(p: Page, mut c: Ctx, id: u64, x: f32, y: f32, w: f32, link: u64) -> Flow needs { Measure } {
+    let st = p.styles.list[id]
+    let kids: Vec<u64> = []
+    parts_of(p, id, mut kids, 0)
+    if st.display == .ListItem { marker(p, mut c, id, x, y) }
+    let cur = y
+    let hang: f32 = 0.0
+    let first = !is_root(p, id) && edges(st, w)[TOP] == 0.0
+    let run: Vec<u64> = []
+    for i in 0..kids.len() + 1 {
+        let k = if i < kids.len() { kids[i] } else { NONE }
+        if k != NONE {
+            let ks = p.styles.list[k]
+            let loose = !p.doc.is_text(k) && (ks.float != .None || ks.out_of_flow())
+            // Floats and positioned boxes amid text belong to its lines.
+            if (in_line(p, k) && !holds_block(p, k, 0)) || (loose && !run.is_empty()) { run.push(k); continue }
+        }
+        if !run.is_empty() {
+            let h = lines(p, mut c, id, run, x, cur + fmax(hang, 0.0), w, link)
+            if h > 0.0 { cur += hang + h; hang = 0.0; first = false }
+            run.clear()
+        }
+        if k == NONE { break }
+        let ks = p.styles.list[k]
+        if ks.out_of_flow() { c.pending.push(Pending { id: k, x, y: cur + hang, link }); continue }
+        if ks.float != .None { place_float(p, mut c, k, x, x + w, cur + hang, link); continue }
+        let mt = top_margin(p, k, w, 0)
+        // The first child's margin has already moved this box down.
+        if first { mt = 0.0 }
+        hang = if first { 0.0 } else { join(hang, mt) }
+        if ks.clear != .None {
+            let to = cleared(c, ks.clear, cur + hang)
+            if to > cur + hang { cur = to; hang = 0.0 }
+        }
+        let top = cur + hang
+        let (bx, bw) = place_block(p, mut c, k, x, w, mut top)
+        let h = box(p, mut c, k, bx, top, bw, 0.0, link)
+        let below = bottom_margin(p, k, w, 0)
+        if h == 0.0 && ks.height.auto && !is_root(p, k) { hang = join(hang, below); cur = top - fmax(hang, 0.0) + (if hang < 0.0 { -hang } else { 0.0 }) }
+        else { cur = top + h; hang = below; first = false }
+    }
+    Flow { h: fmax(cur - y, 0.0), margin: hang }
+}
+
+/// The margin below `id` once its last child's margin has joined it.
+priv fn bottom_margin(p: Page, id: u64, base: f32, depth: u64) -> f32 {
+    let st = p.styles.list[id]
+    let own = st.margin[BOTTOM].of(base, 0.0)
+    if depth > 40 || is_root(p, id) || edges(st, base)[BOTTOM] > 0.0 || !st.height.auto || replaced(p.doc.nodes[id].tag) { return own }
+    let kids: Vec<u64> = []
+    parts_of(p, id, mut kids, 0)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        let k = kids[i]
+        if p.doc.is_text(k) && p.doc.nodes[k].text.trim().is_empty() { continue }
+        let ks = p.styles.list[k]
+        if ks.float != .None || ks.out_of_flow() { continue }
+        if in_line(p, k) && !holds_block(p, k, 0) { return own }
+        return join(own, bottom_margin(p, k, base, depth + 1))
+    }
+    own
+}
+
+/// Where a block-level child goes across the line, and how wide it is. May move `top` below floats.
+priv fn place_block(p: Page, mut c: Ctx, id: u64, x: f32, w: f32, mut top: f32) -> (f32, f32) needs { Measure } {
+    let st = p.styles.list[id]
+    let ml = st.margin[LEFT].of(w, 0.0)
+    let mr = st.margin[RIGHT].of(w, 0.0)
+    let shrinks = st.display == .Table || replaced(p.doc.nodes[id].tag)
+    let lx = x
+    let lw = w
+    // Boxes that keep their own floats stand beside outer ones instead of under them.
+    if is_root(p, id) && !c.floats.is_empty() {
+        let need = if shrinks { fmin(shrink_width(p, mut c, id, w), w) } else if st.width.auto { fmin(natural(p, mut c, id).min, w) } else { wanted_width(st, w, w) }
+        loop {
+            let (l, r) = beside(c, x, x + w, top, 1.0)
+            let next = next_gap(c, top)
+            if r - l >= need || next <= top { lx = l; lw = r - l; break }
+            top = next
+        }
+    }
+    let room = fmax(lw - ml - mr, 0.0)
+    let bw = if shrinks { shrink_width(p, mut c, id, room) } else { wanted_width(st, lw, room) }
+    let free = lw - ml - mr - bw
+    let both = st.margin[LEFT].auto && st.margin[RIGHT].auto
+    if free > 0.0 {
+        if both { return (lx + free / 2.0, bw) }
+        if st.margin[LEFT].auto { return (lx + free, bw) }
+    }
+    (lx + ml, bw)
+}
+
+pub fn marker_text(m: Marker, n: i64) -> str {
+    match m {
+        .None => ""
+        .Disc => "\u{2022}"
+        .Circle => "\u{25e6}"
+        .Square => "\u{25aa}"
+        .Decimal => "$n."
+        .LowerAlpha | .UpperAlpha => {
+            if n < 1 { return "$n." }
+            let out: str = ""
+            let k = n.to_u64()
+            let base: u32 = if m == .LowerAlpha { 'a' } else { 'A' }
+            let letters: Vec<u32> = []
+            while k > 0 { letters.push(base + ((k - 1) % 26).to_u32()); k = (k - 1) / 26 }
+            letters.reverse()
+            for l in letters { out.push_scalar(l) }
+            out.push(".")
+            out
+        }
+        .LowerRoman | .UpperRoman => {
+            if n < 1 || n > 3999 { return "$n." }
+            let names = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+            let worth: [i64; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+            let out: str = ""
+            let k = n
+            for i in 0..13u64 { while k >= worth[i] { out.push(names[i]); k -= worth[i] } }
+            out.push(".")
+            if m == .UpperRoman { recase(out, .Upper) } else { out }
+        }
+    }
+}
+
+priv fn marker(p: Page, mut c: Ctx, id: u64, x: f32, y: f32) needs { Measure } {
+    let st = p.styles.list[id]
+    if st.marker == .None || !st.visible { return }
+    let n: i64 = 1
+    let parent = p.doc.nodes[id].parent
+    if parent != NONE {
+        if number(p.doc.attr(parent, "start")) is .Some(s) { n = s.to_i64() }
+        for k in p.doc.nodes[parent].children {
+            let v = number(p.doc.attr(k, "value"))
+            if p.doc.nodes[k].tag == "li" { if v is .Some(s) { n = s.to_i64() } }
+            if k == id { break }
+            if p.doc.nodes[k].tag == "li" { n += 1 }
+        }
+    }
+    let text = marker_text(st.marker, n)
+    let w = Measure.width(text, st.size, st.face())
+    let lh = st.line_height()
+    // The marker is not underlined or a link even when the item is.
+    let plain = Style { underline: false, strike: false, ..st }
+    text_item(mut c, plain, x - w - st.size * 0.45, y + lh / 2.0 + st.size * 0.35, w, text, id, NONE)
+}
+
+pub fn recase(s: str, to: Case) -> str from {} {
+    if to == .None { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let start = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let up = b >= 'a' && b <= 'z' && (to == .Upper || (to == .Capital && start))
+        out.push_byte(if up { b - 32 } else if to == .Lower { lower(b) } else { b })
+        start = is_space(b) || b == '-'
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- Lines ----
+
+@derive(Copy, Eq) priv enum PieceKind { Word, Space, Break, Box, Gap, Float, Abs, Anchor }
+
+/// One thing in a line: a word, a space, a box, or a place where something else happens.
+priv struct Piece {
+    kind: PieceKind
+    text: str = ""
+    w: f32 = 0.0
+    /// The element whose style applies.
+    node: u64
+    link: u64 = NONE
+    /// The nearest inline ancestor with a background, or `NONE`.
+    back: u64 = NONE
+    /// A line may end before this piece.
+    split: bool = false
+}
+
+priv struct Gather {
+    pieces: Vec<Piece> = []
+    /// The last thing was a collapsible space, or the start of the block.
+    spaced: bool = true
+    /// The next word may start a line.
+    split: bool = true
+}
+
+/// Characters a line may break beside: Chinese, Japanese and Korean text has no spaces.
+priv fn wide_char(ch: u32) -> bool { (ch >= 0x2e80 && ch < 0xd7a4) || (ch >= 0xf900 && ch < 0xfb00) || (ch >= 0xff00 && ch < 0xffe0) || (ch >= 0x20000 && ch < 0x3fffe) }
+
+priv fn push_word(mut g: Gather, st: Style, text: str, node: u64, link: u64, back: u64) needs { Measure } {
+    let t = recase(text, st.case)
+    let w = Measure.width(t, st.size, st.face())
+    g.pieces.push(Piece { kind: .Word, text: move t, w, node, link, back, split: g.split })
+    g.split = false
+    g.spaced = false
+}
+
+priv fn gather_text(p: Page, mut g: Gather, text: str, node: u64, link: u64, back: u64) needs { Measure } {
+    let st = p.styles.list[node]
+    if !st.visible { return }
+    let keep = st.space is .Pre | .PreWrap
+    let wraps = !(st.space is .Pre | .NoWrap)
+    let gap = Measure.width(" ", st.size, st.face())
+    let n = text.len()
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if is_space(b) {
+            if i > from { push_word(mut g, st, cut(text, from, i), node, link, back) }
+            if b == '\n' && (keep || st.space == .PreLine) {
+                g.pieces.push(Piece { kind: .Break, node })
+                g.spaced = true
+                g.split = true
+            } else if keep {
+                if b != '\r' {
+                    g.pieces.push(Piece { kind: .Space, w: if b == '\t' { gap * 8.0 } else { gap }, node, link, back, text: " " })
+                    g.split = wraps
+                }
+            } else {
+                if !g.spaced { g.pieces.push(Piece { kind: .Space, w: gap, node, link, back, text: " " }) }
+                g.spaced = true
+                if wraps { g.split = true }
+            }
+            i += 1
+            from = i
+            continue
+        }
+        if b < 0xe2 { i += 1; continue }
+        let ch = std.text.decode_char(text, i)
+        let size: u64 = if b >= 0xf0 { 4 } else { 3 }
+        if wide_char(ch.c) && wraps {
+            if i > from { push_word(mut g, st, cut(text, from, i), node, link, back) }
+            g.split = true
+            push_word(mut g, st, cut(text, i, std.num.min(i + size, n)), node, link, back)
+            g.split = true
+            from = std.num.min(i + size, n)
+        }
+        i += size
+    }
+    if n > from { push_word(mut g, st, cut(text, from, n), node, link, back) }
+}
+
+priv fn gather(p: Page, mut c: Ctx, mut g: Gather, id: u64, outer: u64, back: u64, w: f32, depth: u64) needs { Measure } {
+    let d = p.doc
+    if d.is_text(id) {
+        gather_text(p, mut g, d.nodes[id].text, d.nodes[id].parent, outer, back)
+        return
+    }
+    if skipped(p, id) || depth > 100 { return }
+    let st = p.styles.list[id]
+    if st.out_of_flow() { g.pieces.push(Piece { kind: .Abs, node: id, link: outer }); return }
+    if st.float != .None { g.pieces.push(Piece { kind: .Float, node: id, link: outer }); return }
+    if d.nodes[id].tag == "br" {
+        g.pieces.push(Piece { kind: .Break, node: id })
+        g.spaced = true
+        g.split = true
+        return
+    }
+    if d.nodes[id].tag == "wbr" { g.split = true; return }
+    if !(st.display is .Inline | .Contents) || st.atomic {
+        let ml = st.margin[LEFT].of(w, 0.0)
+        let mr = st.margin[RIGHT].of(w, 0.0)
+        let bw = shrink_width(p, mut c, id, fmax(w - ml - mr, 0.0))
+        g.pieces.push(Piece { kind: .Box, w: bw + ml + mr, node: id, link: outer, split: !(st.space is .NoWrap | .Pre) })
+        g.spaced = false
+        g.split = !(st.space is .NoWrap | .Pre)
+        return
+    }
+    let link = target_of(p, mut c, id, outer)
+    if d.has_attr(id, "id") || d.has_attr(id, "name") { g.pieces.push(Piece { kind: .Anchor, node: id }) }
+    let under = if alpha(st.bg) > 0 { id } else { back }
+    let e = edges(st, w)
+    let before = e[LEFT] + st.margin[LEFT].of(w, 0.0)
+    let after = e[RIGHT] + st.margin[RIGHT].of(w, 0.0)
+    if before != 0.0 { g.pieces.push(Piece { kind: .Gap, w: before, node: id, back: under, split: g.split }); g.split = false }
+    for k in d.nodes[id].children { gather(p, mut c, mut g, k, link, under, w, depth + 1) }
+    if after != 0.0 { g.pieces.push(Piece { kind: .Gap, w: after, node: id, back: under }) }
+}
+
+/// The width of piece `i` and those that must stay on its line.
+priv fn chunk(pieces: Vec<Piece>, i: u64) -> f32 {
+    let w = pieces[i].w
+    let j = i + 1
+    while j < pieces.len() && !pieces[j].split && !(pieces[j].kind is .Space | .Break) { w += pieces[j].w; j += 1 }
+    w
+}
+
+/// Lays out inline content in lines; answers their total height.
+priv fn lines(p: Page, mut c: Ctx, id: u64, run: Vec<u64>, x: f32, y: f32, w: f32, link: u64) -> f32 needs { Measure } {
+    let g = Gather {}
+    for k in run { gather(p, mut c, mut g, k, link, NONE, w, 0) }
+    let st = p.styles.list[id]
+    let pieces = move g.pieces
+    let n = pieces.len()
+    let i: u64 = 0
+    let cur = y
+    while i < n {
+        let lh = st.line_height()
+        let (l, r) = beside(c, x, x + w, cur, lh)
+        // Spaces at the start of a line vanish, unless they are kept as written.
+        while i < n && pieces[i].kind == .Space && !(p.styles.list[pieces[i].node].space is .Pre | .PreWrap) { i += 1 }
+        let from = i
+        let used: f32 = 0.0
+        // `used` without the spaces at the end, which take no room.
+        let solid: f32 = 0.0
+        let any = false
+        let broke = false
+        while i < n {
+            let kind = pieces[i].kind
+            if kind == .Break { i += 1; broke = true; break }
+            if kind == .Float {
+                // A float that arrives mid-line starts beside this line if it fits, else below it.
+                let fid = pieces[i].node
+                let before = c.floats.len()
+                let crowded = any && shrink_width(p, mut c, fid, w) > r - l - used
+                place_float(p, mut c, fid, x, x + w, if crowded { cur + lh } else { cur }, pieces[i].link)
+                pieces[i].kind = .Anchor
+                if c.floats.len() > before {
+                    let (nl, nr) = beside(c, x, x + w, cur, lh)
+                    l = nl
+                    r = nr
+                }
+                i += 1
+                continue
+            }
+            if kind == .Abs { c.pending.push(Pending { id: pieces[i].node, x: l + used, y: cur, link: pieces[i].link }); i += 1; continue }
+            if kind == .Anchor { c.anchors.push((pieces[i].node, cur)); i += 1; continue }
+            if pieces[i].split && any && kind != .Space && used + chunk(pieces, i) > r - l + 0.01 { break }
+            used += pieces[i].w
+            if kind != .Space { any = true; solid = used }
+            i += 1
+        }
+        // Too narrow beside the floats for even one word: try below them.
+        if any && !broke && solid > r - l + 0.01 && (l > x || r < x + w) && next_gap(c, cur) > cur {
+            cur = next_gap(c, cur)
+            i = from
+            continue
+        }
+        if !any && !broke { continue }
+        let to = if broke { i - 1 } else { i }
+        cur += line(p, mut c, id, pieces, from, to, l, r, cur, link)
+        if broke {
+            let br = p.styles.list[pieces[i - 1].node]
+            if br.clear != .None { cur = cleared(c, br.clear, cur) }
+        }
+    }
+    cur - y
+}
+
+/// Draws pieces `from..to` as one line across `l..r`; answers its height.
+priv fn line(p: Page, mut c: Ctx, id: u64, pieces: Vec<Piece>, from: u64, to: u64, l: f32, r: f32, y: f32, link: u64) -> f32 needs { Measure } {
+    let st = p.styles.list[id]
+    let end = to
+    while end > from && pieces[end - 1].kind == .Space { end -= 1 }
+    // Boxes are laid out first, into their own list: their heights shape the line.
+    let boxes: Vec<Vec<Item>> = []
+    let heights: Vec<f32> = []
+    // Even an empty line is as tall as the block's own font.
+    let up = st.line_height() / 2.0 + st.size * 0.35
+    let down = st.line_height() - up
+    let used: f32 = 0.0
+    for i in from..end {
+        let s = p.styles.list[pieces[i].node]
+        used += pieces[i].w
+        if pieces[i].kind == .Word {
+            let lh = s.line_height()
+            let rise = raised(s)
+            up = fmax(up, lh / 2.0 + s.size * 0.35 + rise)
+            down = fmax(down, lh / 2.0 - s.size * 0.35 - rise)
+        } else if pieces[i].kind == .Box {
+            let kept = std.mem.replace(mut c.out, [])
+            let ml = s.margin[LEFT].of(r - l, 0.0)
+            let mr = s.margin[RIGHT].of(r - l, 0.0)
+            let mt = s.margin[TOP].of(r - l, 0.0)
+            let mb = s.margin[BOTTOM].of(r - l, 0.0)
+            let h = box(p, mut c, pieces[i].node, ml, mt, pieces[i].w - ml - mr, 0.0, pieces[i].link)
+            let made = std.mem.replace(mut c.out, move kept)
+            boxes.push(move made)
+            let whole = h + mt + mb
+            let (a, b) = box_reach(p, pieces[i].node, s, st, whole)
+            heights.push(whole)
+            up = fmax(up, a)
+            down = fmax(down, b)
+        }
+    }
+    let base = y + up
+    let free = fmax(r - l - used, 0.0)
+    let at = l + (match st.align { .Center => free / 2.0, .End => free, _ => 0.0 })
+    let nth: u64 = 0
+    let i = from
+    while i < end {
+        let one = pieces[i]
+        if one.kind == .Box {
+            let s = p.styles.list[one.node]
+            let h = heights[nth]
+            let (a, b) = box_reach(p, one.node, s, st, h)
+            let top = if s.valign == .Top { y } else if s.valign == .Bottom { y + up + down - h } else { base - a }
+            let _ = b
+            let start = c.out.len()
+            let made = std.mem.replace(mut boxes[nth], [])
+            c.out.append_move(move made)
+            shift(mut c.out, start, at, top)
+            at += one.w
+            nth += 1
+            i += 1
+            continue
+        }
+        if !(one.kind is .Word | .Space | .Gap) { i += 1; continue }
+        // Neighbours from one element draw as a single run.
+        let j = i
+        let text: str = ""
+        let w: f32 = 0.0
+        while j < end && pieces[j].node == one.node && pieces[j].kind == one.kind || j < end && j > i && one.kind != .Gap && pieces[j].node == one.node && (pieces[j].kind is .Word | .Space) {
+            text.push(pieces[j].text)
+            w += pieces[j].w
+            j += 1
+        }
+        let s = p.styles.list[one.node]
+        if one.back != NONE {
+            let bs = p.styles.list[one.back]
+            c.out.push(Item { kind: .Rect, x: at, y: base - bs.size * 0.95, w, h: bs.size * 1.25, color: bs.bg, link: one.link, layer: c.layer })
+        }
+        if one.kind != .Gap { text_item(mut c, s, at, base - raised(s), w, text, one.node, one.link) }
+        at += w
+        i = j
+    }
+    up + down
+}
+
+priv fn raised(s: Style) -> f32 { match s.valign { .Super => s.size * 0.4, .Sub => -s.size * 0.2, _ => 0.0 } }
+
+/// How far a box of height `h` reaches above and below the baseline.
+priv fn box_reach(p: Page, id: u64, s: Style, line: Style, h: f32) -> (f32, f32) {
+    let tag = p.doc.nodes[id].tag.clone()
+    let texty = !(tag == "img" || tag == "svg" || tag == "video" || tag == "iframe" || tag == "textarea")
+    if s.valign == .Top || s.valign == .Bottom { return (h * 0.5, h * 0.5) }
+    if s.valign == .Middle { return (h / 2.0 + line.size * 0.25, h / 2.0 - line.size * 0.25) }
+    // Text inside sits on the outer baseline when the box is one line tall.
+    if texty && h < s.line_height() * 2.5 { return (h / 2.0 + s.size * 0.35, h / 2.0 - s.size * 0.35) }
+    (h, 0.0)
+}
+
+// ---- Intrinsic widths ----
+
+/// `natural` plus margins.
+priv fn intrinsic(p: Page, mut c: Ctx, id: u64) -> Size needs { Measure } {
+    let s = natural(p, mut c, id)
+    let st = p.styles.list[id]
+    let m = st.margin[LEFT].of(0.0, 0.0) + st.margin[RIGHT].of(0.0, 0.0)
+    Size { min: fmax(s.min + m, 0.0), max: fmax(s.max + m, 0.0) }
+}
+
+/// The narrowest and widest useful border-box width of `id`.
+priv fn natural(p: Page, mut c: Ctx, id: u64) -> Size needs { Measure } {
+    if c.sizes[id].max >= 0.0 { return c.sizes[id] }
+    if c.depth > 400 { return Size { min: 0.0, max: 0.0 } }
+    c.depth += 1
+    defer { c.depth -= 1 }
+    let st = p.styles.list[id]
+    let e = edges(st, 0.0)
+    let extra = e[LEFT] + e[RIGHT]
+    let s = Size { min: 0.0, max: 0.0 }
+    if replaced(p.doc.nodes[id].tag) {
+        let w = replaced_size(p, id, 0.0).0
+        // A percentage width can shrink to nothing.
+        let soft = st.width.pct > 0.0 || st.max_w.pct > 0.0
+        if soft { w = replaced_size(p, id, p.vp.w).0 }
+        s = Size { min: if soft { 0.0 } else { w }, max: w }
+    } else if !st.width.auto && st.width.pct == 0.0 {
+        let w = wanted_width(st, 0.0, 0.0)
+        s = Size { min: w, max: w }
+    } else {
+        s = match st.display {
+            .Table => table_size(p, mut c, id)
+            .Flex => row_size(p, mut c, id, st)
+            _ => flow_size(p, mut c, id)
+        }
+        s = Size { min: s.min + extra, max: s.max + extra }
+        let grown = if st.border_box { 0.0 } else { extra }
+        if !st.max_w.auto && st.max_w.pct == 0.0 { s = Size { min: fmin(s.min, st.max_w.px + grown), max: fmin(s.max, st.max_w.px + grown) } }
+        if !st.min_w.auto && st.min_w.pct == 0.0 { s = Size { min: fmax(s.min, st.min_w.px + grown), max: fmax(s.max, st.min_w.px + grown) } }
+    }
+    if s.max < s.min { s.max = s.min }
+    c.sizes[id] = s
+    s
+}
+
+priv fn flow_size(p: Page, mut c: Ctx, id: u64) -> Size needs { Measure } {
+    let kids: Vec<u64> = []
+    parts_of(p, id, mut kids, 0)
+    let best = Size { min: 0.0, max: 0.0 }
+    let run: Vec<u64> = []
+    let floats: f32 = 0.0
+    for i in 0..kids.len() + 1 {
+        if i < kids.len() && in_line(p, kids[i]) && !holds_block(p, kids[i], 0) { run.push(kids[i]); continue }
+        if !run.is_empty() {
+            let s = run_size(p, mut c, run)
+            best = Size { min: fmax(best.min, s.min), max: fmax(best.max, s.max + floats) }
+            run.clear()
+        }
+        if i == kids.len() { break }
+        let ks = p.styles.list[kids[i]]
+        if ks.out_of_flow() { continue }
+        let s = intrinsic(p, mut c, kids[i])
+        if ks.float != .None { floats += s.max; best = Size { min: fmax(best.min, s.min), max: fmax(best.max, floats) } }
+        else { best = Size { min: fmax(best.min, s.min), max: fmax(best.max, s.max) } }
+    }
+    best
+}
+
+priv fn run_size(p: Page, mut c: Ctx, run: Vec<u64>) -> Size needs { Measure } {
+    let g = Gather {}
+    // Links seen while measuring are not on the page yet.
+    let kept = c.targets.len()
+    for k in run { gather(p, mut c, mut g, k, NONE, NONE, HUGE, 0) }
+    c.targets.truncate(kept)
+    let widest: f32 = 0.0
+    let min: f32 = 0.0
+    let row: f32 = 0.0
+    let word: f32 = 0.0
+    let trailing: f32 = 0.0
+    for q in g.pieces {
+        if q.kind == .Break { widest = fmax(widest, row - trailing); row = 0.0; word = 0.0; trailing = 0.0; continue }
+        if q.kind is .Float { let s = intrinsic(p, mut c, q.node); min = fmax(min, s.min); row += s.max; continue }
+        if q.kind is .Abs | .Anchor { continue }
+        if q.split { word = 0.0 }
+        if q.kind == .Space { trailing = q.w } else { trailing = 0.0 }
+        let least = if q.kind == .Box { intrinsic(p, mut c, q.node).min } else if q.kind == .Space { 0.0 } else { q.w }
+        word += least
+        row += q.w
+        min = fmax(min, word)
+    }
+    widest = fmax(widest, row - trailing)
+    Size { min, max: widest }
+}
+
+priv fn row_size(p: Page, mut c: Ctx, id: u64, st: Style) -> Size needs { Measure } {
+    let kids = flex_items(p, id)
+    let s = Size { min: 0.0, max: 0.0 }
+    for i in 0..kids.len() {
+        let one = item_size(p, mut c, kids[i])
+        if st.column { s = Size { min: fmax(s.min, one.min), max: fmax(s.max, one.max) } }
+        else {
+            let gap = if i > 0 { st.gap_x } else { 0.0 }
+            s = Size { min: if st.wrap { fmax(s.min, one.min) } else { s.min + one.min + gap }, max: s.max + one.max + gap }
+        }
+    }
+    s
+}

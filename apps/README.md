@@ -25,6 +25,7 @@ Build any app from the repository root with `blood build <entry> -o <name>` (see
 | [`bmd`](bmd/) | Markdown renderer for terminal ANSI or semantic HTML5 |
 | [`bpm`](bpm/) | Process list viewer |
 | [`bproto`](bproto/) | Protobuf v3 schema binding generator (`.pb.blood`) |
+| [`browser`](browser/) | Graphical web browser: HTML, CSS, pictures, forms, and tabs, without JavaScript |
 | [`bsed`](bsed/) | POSIX and GNU `sed` stream editor |
 | [`bsort`](bsort/) | C-locale text and binary record sorter |
 | [`bsqlite`](bsqlite/) | SQL script runner for SQLite `.db` files (with `-wal`) |

@@ -1,0 +1,254 @@
+/// HTML parsing: a forgiving tokenizer and tree builder in one pass. It never refuses input:
+/// unknown tags become elements and missing end tags are implied.
+namespace browser
+
+priv const VOID_TAGS: [str; 15] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "keygen",
+]
+
+/// Tags whose start closes an open `<p>`.
+priv const CLOSES_P: [str; 34] = [
+    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl", "fieldset",
+    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "main", "menu",
+    "nav", "ol", "p", "pre", "section", "table", "ul", "summary", "search",
+]
+
+priv const HEAD_TAGS: [str; 9] = ["title", "meta", "link", "style", "script", "base", "noscript", "template", "bgsound"]
+
+/// Elements nested deeper than this become siblings, so hostile pages cannot overflow the stack.
+priv const MAX_DEPTH: u64 = 200
+
+priv fn in_list(xs: [str], s: str) -> bool {
+    for x in xs { if x == s { return true } }
+    false
+}
+
+priv fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv struct Builder {
+    doc: Doc
+    stack: Vec<u64>
+    in_body: bool = false
+}
+
+priv fn top(b: Builder) -> u64 { b.stack[b.stack.len() - 1] }
+
+/// Closes `tag` if it is open and no element of `fence` is open inside it.
+priv fn close_until(mut b: Builder, tag: str, fence: [str]) {
+    let i = b.stack.len()
+    while i > 1 {
+        i -= 1
+        let open = b.doc.nodes[b.stack[i]].tag.clone()
+        if open == tag {
+            // `<html>` and `<body>` stay open.
+            if i >= 2 { b.stack.truncate(i) }
+            return
+        }
+        if in_list(fence, open) { return }
+    }
+}
+
+priv fn enter_body(mut b: Builder) {
+    if !b.in_body {
+        b.in_body = true
+        b.stack.truncate(1)
+        b.stack.push(b.doc.body)
+    }
+}
+
+priv fn add_text(mut b: Builder, move text: str) {
+    if text.is_empty() { return }
+    if !b.in_body {
+        if text.trim().is_empty() { return }
+        enter_body(mut b)
+    }
+    let parent = top(b)
+    let _ = b.doc.append(parent, Node { tag: "", text: move text })
+}
+
+priv fn merge_attrs(mut b: Builder, id: u64, move attrs: Vec<Attr>) {
+    for a in move attrs {
+        if !b.doc.has_attr(id, a.name) { b.doc.nodes[id].attrs.push(move a) }
+    }
+}
+
+priv const NO_FENCE: [str; 0] = []
+priv const LIST_FENCE: [str; 5] = ["ul", "ol", "menu", "dl", "table"]
+priv const TABLE_FENCE: [str; 1] = ["table"]
+priv const P_FENCE: [str; 6] = ["table", "td", "th", "button", "caption", "object"]
+priv const CELL_FENCE: [str; 5] = ["td", "th", "table", "caption", "button"]
+
+priv fn open_tag(mut b: Builder, move tag: str, move attrs: Vec<Attr>, self_closing: bool) {
+    if tag == "html" { merge_attrs(mut b, 0, move attrs); return }
+    if tag == "head" { return }
+    if tag == "body" {
+        enter_body(mut b)
+        let body = b.doc.body
+        merge_attrs(mut b, body, move attrs)
+        return
+    }
+    if !b.in_body && !in_list(HEAD_TAGS, tag) { enter_body(mut b) }
+    if in_list(CLOSES_P, tag) { close_until(mut b, "p", P_FENCE) }
+    if tag == "li" { close_until(mut b, "li", LIST_FENCE) }
+    if tag == "dt" || tag == "dd" {
+        close_until(mut b, "dt", LIST_FENCE)
+        close_until(mut b, "dd", LIST_FENCE)
+    }
+    if tag == "option" || tag == "optgroup" { close_until(mut b, "option", ["select"]) }
+    if tag == "a" { close_until(mut b, "a", CELL_FENCE) }
+    if tag == "td" || tag == "th" {
+        close_until(mut b, "td", ["tr", "table"])
+        close_until(mut b, "th", ["tr", "table"])
+    }
+    if tag == "tr" { close_until(mut b, "tr", TABLE_FENCE) }
+    if tag == "tbody" || tag == "thead" || tag == "tfoot" {
+        for t in ["tr", "tbody", "thead", "tfoot", "caption", "colgroup"] { close_until(mut b, t, TABLE_FENCE) }
+    }
+    let void = in_list(VOID_TAGS, tag)
+    let svg = self_closing && inside(b, "svg")
+    let parent = top(b)
+    let id = b.doc.append(parent, Node { tag: move tag, attrs: move attrs })
+    if !void && !svg && b.stack.len() < MAX_DEPTH { b.stack.push(id) }
+}
+
+priv fn inside(b: Builder, tag: str) -> bool {
+    for id in b.stack { if b.doc.nodes[id].tag == tag { return true } }
+    false
+}
+
+priv fn close_tag(mut b: Builder, tag: str) {
+    if tag == "head" { enter_body(mut b); return }
+    if tag == "html" || tag == "body" { return }
+    if tag == "br" { open_tag(mut b, "br", [], false); return }
+    if tag == "p" && !inside(b, "p") { open_tag(mut b, "p", [], false) }
+    if tag == "table" { close_until(mut b, tag, NO_FENCE); return }
+    if tag == "tr" || tag == "tbody" || tag == "thead" || tag == "tfoot" || tag == "td" || tag == "th" {
+        close_until(mut b, tag, TABLE_FENCE)
+        return
+    }
+    close_until(mut b, tag, CELL_FENCE)
+}
+
+/// Finds `</tag` from `from`, ignoring case; the end of `s` when there is none.
+priv fn find_close(s: str, from: u64, tag: str) -> u64 {
+    let i = from
+    while i + 2 + tag.len() <= s.len() {
+        if s.byte(i) == '<' && s.byte(i + 1) == '/' {
+            let j: u64 = 0
+            while j < tag.len() && lower(s.byte(i + 2 + j)) == tag.byte(j) { j += 1 }
+            if j == tag.len() { return i }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+pub fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// `s` with ASCII letters in lower case.
+pub fn lowercase(s: str) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(lower(s.byte(i))) }
+    out.to_str() ?? ""
+}
+
+priv fn index_of(s: str, needle: str, from: u64) -> u64 { s.find_from(needle, from) ?? s.len() }
+
+/// Parses `s`; every document has `<html>`, `<head>` and `<body>`.
+pub fn parse_html(s: str) -> Doc {
+    let doc = Doc {}
+    let root = doc.append(NONE, Node { tag: "html" })
+    doc.head = doc.append(root, Node { tag: "head" })
+    doc.body = doc.append(root, Node { tag: "body" })
+    let head = doc.head
+    let b = Builder { doc: move doc, stack: [root, head] }
+    let n = s.len()
+    let i: u64 = 0
+    let text: u64 = 0
+    while i < n {
+        if s.byte(i) != '<' || i + 1 >= n { i += 1; continue }
+        let c = s.byte(i + 1)
+        if !(is_alpha(c) || c == '/' || c == '!' || c == '?') { i += 1; continue }
+        if i > text { add_text(mut b, decode_entities(cut(s, text, i))) }
+        if c == '!' || c == '?' {
+            if i + 4 <= n && s.byte(i + 2) == '-' && s.byte(i + 3) == '-' {
+                i = std.num.min(index_of(s, "-->", i + 4) + 3, n)
+            } else {
+                i = std.num.min(index_of(s, ">", i) + 1, n)
+            }
+            text = i
+            continue
+        }
+        let closing = c == '/'
+        let p = if closing { i + 2 } else { i + 1 }
+        let start = p
+        while p < n && !is_space(s.byte(p)) && s.byte(p) != '>' && s.byte(p) != '/' { p += 1 }
+        let tag = lowercase(cut(s, start, p))
+        let attrs: Vec<Attr> = []
+        let self_closing = false
+        p = parse_attrs(s, p, mut attrs, mut self_closing)
+        i = p
+        text = p
+        if closing {
+            close_tag(mut b, tag)
+            continue
+        }
+        let raw = tag == "script" || tag == "style" || tag == "title" || tag == "textarea" || tag == "noframes" || tag == "iframe"
+        let name = tag.clone()
+        open_tag(mut b, move tag, move attrs, self_closing)
+        if raw {
+            let end = find_close(s, p, name)
+            if end > p {
+                let body = cut(s, p, end)
+                let value = if name == "title" || name == "textarea" { decode_entities(body) } else { move body }
+                let parent = top(b)
+                let _ = b.doc.append(parent, Node { tag: "", text: move value })
+            }
+            if b.stack.len() > 1 { b.stack.truncate(b.stack.len() - 1) }
+            i = std.num.min(index_of(s, ">", end) + 1, n)
+            text = i
+        }
+    }
+    if n > text { add_text(mut b, decode_entities(cut(s, text, n))) }
+    b.doc
+}
+
+/// Reads attributes from `p` up to and including `>`; answers where the tag ends.
+priv fn parse_attrs(s: str, from: u64, mut out: Vec<Attr>, mut self_closing: bool) -> u64 {
+    let n = s.len()
+    let p = from
+    while p < n {
+        let c = s.byte(p)
+        if c == '>' { return p + 1 }
+        if is_space(c) { p += 1; continue }
+        if c == '/' {
+            self_closing = p + 1 < n && s.byte(p + 1) == '>'
+            p += 1
+            continue
+        }
+        let a = p
+        p += 1
+        while p < n && !is_space(s.byte(p)) && s.byte(p) != '=' && s.byte(p) != '>' && s.byte(p) != '/' { p += 1 }
+        let name = lowercase(cut(s, a, p))
+        while p < n && is_space(s.byte(p)) { p += 1 }
+        let value: str = ""
+        if p < n && s.byte(p) == '=' {
+            p += 1
+            while p < n && is_space(s.byte(p)) { p += 1 }
+            if p < n && (s.byte(p) == '"' || s.byte(p) == '\'') {
+                let q = s.byte(p)
+                let v = p + 1
+                p = v
+                while p < n && s.byte(p) != q { p += 1 }
+                value = decode_entities(cut(s, v, p))
+                if p < n { p += 1 }
+            } else {
+                let v = p
+                while p < n && !is_space(s.byte(p)) && s.byte(p) != '>' { p += 1 }
+                value = decode_entities(cut(s, v, p))
+            }
+        }
+        out.push(Attr { name: move name, value: move value })
+    }
+    n
+}

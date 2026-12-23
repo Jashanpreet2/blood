@@ -1,0 +1,127 @@
+namespace browser
+
+
+priv const WINDOW: Viewport = Viewport { w: 800.0, h: 600.0 }
+
+/// Answers `jobs` from `site` (address and content pairs) until nothing more is asked for.
+priv fn serve(mut t: Tab, move first: Vec<Job>, site: [(str, str)]) {
+    let jobs = move first
+    let turns: u64 = 0
+    while !jobs.is_empty() && turns < 50 {
+        turns += 1
+        let j = jobs.remove(0) ?? break
+        let r = Reply { load: j.load, what: j.what, url: j.url.clone(), final_url: j.url.clone(), error: "missing" }
+        for (url, text) in site { if url == j.url { r.text = text.clone(); r.error = ""; r.w = 40; r.h = 20 } }
+        t.take(move r, mut jobs)
+    }
+    provide { Measure.Fixed } { if t.stale(WINDOW) { t.refresh(WINDOW) } }
+}
+
+priv fn visit(mut t: Tab, url: str, site: [(str, str)]) {
+    let jobs: Vec<Job> = []
+    t.go(url, .None, t.load + 1, mut jobs)
+    serve(mut t, move jobs, site)
+}
+
+/// The target of the first text item reading `s`.
+priv fn link_of(t: Tab, s: str) -> u64 {
+    for it in t.layout.items { if it.text == s { return it.link } }
+    NONE
+}
+
+test "typed addresses" {
+    assert typed("example.com/a") == "https://example.com/a" && typed("localhost:8000") == "http://localhost:8000"
+    assert typed("http://x") == "http://x" && typed("/etc/hosts") == "file:///etc/hosts" && typed("") == "about:home"
+    assert typed("two words") == "https://html.duckduckgo.com/html/?q=two+words" && typed("cats").contains("?q=cats")
+}
+
+test "links resolve against the page, and the web cannot reach files" {
+    assert absolute("http://a.b/c/d", "../e?f#g") == "http://a.b/e?f#g" && absolute("http://a.b/", "//x.y/z") == "http://x.y/z"
+    assert may_reach("http://a.b", "https://c.d") && !may_reach("http://a.b", "file:///etc/passwd") && may_reach("file:///a", "file:///b")
+    assert !may_reach("http://a.b", "javascript:alert(1)")
+}
+
+test "text encodings" {
+    assert decode_text([0x63, 0x61, 0x66, 0xe9], "text/html") == "café" && decode_text(std.bytes.of_str("café").view_of(), "") == "café"
+    assert decode_text([0xe9], "text/html; charset=iso-8859-1") == "é"
+}
+
+test "style sheets, imports and pictures load in order" {
+    let t = Tab.new(TEST_KEY)
+    visit(mut t, "http://s/", [
+        ("http://s/", "<title> Hi </title><link rel=stylesheet href=a.css><style>p{color:lime}</style><p>text<img src=i.png>"),
+        ("http://s/a.css", "@import 'b.css'; p { color: red; margin: 0 }"), ("http://s/b.css", "body { margin: 0 } p { color: blue; margin: 9px }"), ("http://s/i.png", ""),
+    ])
+    assert t.title == "Hi" && !t.busy() && t.uploads.len() == 1
+    let img = t.page.doc.find_tag("img")
+    assert t.page.styles.list[t.page.doc.find_tag("p")].color == 0x00ff00ff && t.layout.items[1].y < 20.0
+    for it in t.layout.items { if it.node == img && it.kind == .Image { assert it.w == 40.0 && it.h == 20.0 } }
+}
+
+test "links, history and fragments" {
+    let site = [("http://s/a", "<a href=b#end>next</a>"), ("http://s/b#end", "<p style='height:2000px'>b<p id=end>there<p style='height:900px'>")]
+    let t = Tab.new(TEST_KEY)
+    visit(mut t, "http://s/a", site)
+    let .Some(trip) = t.click(link_of(t, "next")) else { assert false; return }
+    assert trip.url == "http://s/b#end"
+    visit(mut t, trip.url, site)
+    assert t.scroll > 1900.0 && t.can_back() && !t.can_ahead()
+    let jobs: Vec<Job> = []
+    t.go_back(9, mut jobs)
+    serve(mut t, move jobs, site)
+    assert t.url == "http://s/a" && t.can_ahead() && t.scroll == 0.0
+}
+
+test "late answers to an abandoned load are dropped" {
+    let t = Tab.new(TEST_KEY)
+    let jobs: Vec<Job> = []
+    t.go("http://s/slow", .None, 1, mut jobs)
+    t.go("http://s/quick", .None, 2, mut jobs)
+    t.take(Reply { load: 1, what: .Page, url: "http://s/slow", final_url: "http://s/slow", text: "<title>slow" }, mut jobs)
+    assert t.waiting && t.title == ""
+}
+
+test "forms" {
+    let t = Tab.new(TEST_KEY)
+    visit(mut t, "http://s/f?old=1", [("http://s/f?old=1", "<form><input name=q value='a b&c'><input type=checkbox name=k checked><input type=checkbox name=no><input type=hidden name=h value=1><select name=s><option value=x>X<option selected>Y</select><button name=go value=1>Go</button><button name=other>No</button></form><form method=post action=/p><textarea name=t>hey</textarea><input type=submit></form>")])
+    let .Some(trip) = t.click(link_of(t, "Go")) else { assert false; return }
+    assert trip.url == "http://s/f?q=a+b%26c&k=on&h=1&s=Y&go=1" && trip.form is .None
+    let .Some(post) = t.click(link_of(t, "Submit")) else { assert false; return }
+    assert post.url == "http://s/p" && (post.form ?? "") == "t=hey"
+}
+
+test "details open and close" {
+    let t = Tab.new(TEST_KEY)
+    visit(mut t, "http://s/", [("http://s/", "<details><summary>more</summary><p>inside</details>")])
+    assert !t.layout.text().contains("inside")
+    assert t.click(link_of(t, "more")) is .None
+    provide { Measure.Fixed } { t.refresh(WINDOW) }
+    assert t.layout.text() == "more\n\ninside\n"
+}
+
+test "SVG pictures and inline icons are drawn" {
+    let t = Tab.new(TEST_KEY)
+    let jobs: Vec<Job> = []
+    t.go("http://s/", .None, 1, mut jobs)
+    t.take(Reply { load: 1, what: .Page, url: "http://s/", final_url: "http://s/", text: "<p>a<svg width=20 viewBox='0 0 10 5'><rect width=10 height=5 fill=red /></svg>" }, mut jobs)
+    provide { std.sys.FsSys, std.sys.SystemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let job = try { jobs.pop()? } catch { _ => { assert false; return } }
+        let r = run_job(job)
+        assert r.error == "" && r.w == 40 && r.h == 20 && r.pixels[0] == 255 && r.pixels[1] == 0 && r.pixels[3] == 255
+        t.take(move r, mut jobs)
+    }
+    provide { Measure.Fixed } { t.refresh(WINDOW) }
+    let found = false
+    for it in t.layout.items { if it.kind == .Image { found = it.w == 20.0 && it.h == 10.0 } }
+    assert found
+}
+
+test "data addresses" {
+    let job = Job { load: 1, what: .Page, url: "data:text/html;base64,PGI+aGk8L2I+" }
+    provide { std.sys.FsSys, std.sys.SystemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert run_job(job).text == "<b>hi</b>"
+        assert run_job(Job { load: 1, what: .Page, url: "data:,a%20<b" }).text.contains("a &lt;b")
+        let bad = run_job(Job { load: 1, what: .Page, url: "file:///nowhere/x", from: "http://a.b/" })
+        assert !bad.error.is_empty() && bad.text.contains("can't be opened")
+    }
+}
